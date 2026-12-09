@@ -31,6 +31,8 @@ interface ActiveExecution {
   tool: ResumeTool;
   cwd: string;
   terminalProcessId?: number;
+  statusRequestedForPid?: number;
+  footerRepaintedForPid?: number;
   sessionId?: string;
   discovered?: boolean;
   outputRevision?: number;
@@ -237,11 +239,14 @@ function warnAboutUnlinkedCodex(terminal: vscode.Terminal, processId: number): v
   unlinkedCodexNotices.add(processId);
   setTimeout(() => {
     if (stopped || !enabled() || !vscode.window.terminals.includes(terminal) || activeExecutions.get(terminal)?.sessionId) return;
-    output.appendLine(`Codex PID ${processId} is awaiting automatic identification. The extension will request /status when its terminal has a fresh empty prompt.`);
+    output.appendLine(`Codex PID ${processId} is awaiting automatic identification. Waiting for verified session evidence.`);
   }, 5_000);
 }
 
 async function bindAutomatically(terminal: vscode.Terminal, active: ActiveExecution, diagnostic: boolean): Promise<void> {
+  const mayRequestStatus = () => vscode.workspace.getConfiguration("aiAccountSwitcherResume")
+    .get<boolean>("requestCodexStatus", false) && active.statusRequestedForPid !== active.codexProcessId;
+  const requestStatus = mayRequestStatus();
   const pending = automaticBindings.get(terminal);
   if (pending) return pending;
   if (!diagnostic && Date.now() < (automaticBindingAfter.get(terminal) ?? 0)) return;
@@ -251,10 +256,10 @@ async function bindAutomatically(terminal: vscode.Terminal, active: ActiveExecut
     try { process.kill(active.codexProcessId, 0); return true; } catch { return false; }
   };
   const binding = (async () => {
-    output.appendLine(`Checking automatic session identification for Codex PID ${active.codexProcessId}.`);
+    if (requestStatus || diagnostic) output.appendLine(`Checking session identification for Codex PID ${active.codexProcessId}.`);
     // Recover the current composer after missed startup output. A repaint
     // preserves existing input and does not open editor UI.
-    if ((await readTerminalBuffer(terminal))?.composer !== "empty" && valid()) {
+    if (requestStatus && (await readTerminalBuffer(terminal))?.composer !== "empty" && valid()) {
       await redrawTerminal(active.codexProcessId!, valid, (columns, rows) => resizeTerminalBuffer(terminal, columns, rows)).catch(() => undefined);
       await new Promise(resolve => setTimeout(resolve, 150));
     }
@@ -262,22 +267,26 @@ async function bindAutomatically(terminal: vscode.Terminal, active: ActiveExecut
       valid,
       read: () => readTerminalBuffer(terminal),
       status: () => {
+        if (!mayRequestStatus()) return;
         output.appendLine(`Requesting /status automatically in Codex PID ${active.codexProcessId}.`);
         // Separate writes let the TUI process the slash command before Enter.
+        active.statusRequestedForPid = active.codexProcessId;
         terminal.sendText("/status", false);
       },
       enter: () => terminal.sendText("", true),
+      nextTab: () => terminal.sendText("\x1b[C", false),
+      closePanel: () => terminal.sendText("\x1b", false),
       verify: id => codexReader.isInteractiveSession(id, active.cwd),
       wait: ms => new Promise(resolve => setTimeout(resolve, ms)),
-      diagnostic: reason => output.appendLine(`Automatic identification deferred for Codex PID ${active.codexProcessId}: ${reason}.`),
-    });
+      diagnostic: reason => { if (requestStatus || diagnostic) output.appendLine(`Automatic identification deferred for Codex PID ${active.codexProcessId}: ${reason}.`); },
+    }, requestStatus);
     if (!valid()) return;
     if (id) {
       active.sessionId = id;
       active.discovered = false;
       output.appendLine(`Automatically linked Codex PID ${active.codexProcessId} to its verified /status session.`);
       queueHeartbeat();
-    } else if (!active.sessionId) {
+    } else if (!active.sessionId && (requestStatus || diagnostic)) {
       output.appendLine(`Automatic identification deferred for Codex PID ${active.codexProcessId}: a fresh empty prompt or verified status response is not available.`);
     }
   })().catch(error => output.appendLine(`Automatic session identification failed: ${error instanceof Error ? error.message : "unknown error"}`));
@@ -357,7 +366,8 @@ async function observeExecution(terminal: vscode.Terminal, active: ActiveExecuti
       }
       tail = (tail + chunk).slice(-8192);
       // A subsequently displayed different /status invalidates the explicit binding.
-      const observedId = sessionIdFromStatus(tail) ?? (await readTerminalBuffer(terminal))?.statusId;
+      const screen = await readTerminalBuffer(terminal);
+      const observedId = screen?.footerId ?? sessionIdFromStatus(tail) ?? screen?.statusId;
       if (activeExecutions.get(terminal) !== active) return;
       if (observedId && active.sessionId && observedId !== active.sessionId) {
         active.retryPrompt?.invalidate();
@@ -374,7 +384,7 @@ async function observeExecution(terminal: vscode.Terminal, active: ActiveExecuti
         if (verified) {
           active.sessionId = observedId;
           active.discovered = false;
-          output.appendLine("Linked the exact session ID shown by Codex /status.");
+          output.appendLine(screen?.footerId ? "Linked the exact session ID from the live Codex footer." : "Linked the exact session ID shown by Codex /status.");
           queueHeartbeat();
         } else {
           output.appendLine("Observed /status, but session or workspace verification failed. Automatic terminal identification will retry.");
@@ -519,12 +529,28 @@ function refreshDiscovery(diagnostic = false): Promise<void> {
             active.launch = entry.argv ? launchFromArgs(entry.argv) : launchFromCommand(entry.commandLine);
           } catch (error) { active.launchError = String(error); }
         }
+        let footerId = (await readTerminalBuffer(terminal))?.footerId;
+        if (!active.sessionId && !entry.sessionId && !footerId && active.footerRepaintedForPid !== entry.processId) {
+          active.footerRepaintedForPid = entry.processId;
+          const valid = () => !stopped && enabled() && activeExecutions.get(terminal) === active &&
+            active.codexProcessId === entry.processId;
+          await redrawTerminal(entry.processId, valid, (cols, rows) => resizeTerminalBuffer(terminal, cols, rows)).catch(() => undefined);
+          footerId = (await readTerminalBuffer(terminal))?.footerId;
+        }
+        if (footerId && active.sessionId && footerId !== active.sessionId) {
+          active.sessionId = undefined;
+          active.retryPrompt?.invalidate();
+          active.networkResumePrompt?.invalidate();
+          retryPending.delete(terminal);
+          clearPendingGoal(terminal);
+        }
         if (active?.codexProcessId === entry.processId && active.sessionId &&
             path.normalize(active.cwd) === path.normalize(entry.cwd)) {
           usedSessions.add(active.sessionId);
           continue;
         }
-        const sessionId = entry.sessionId;
+        if (entry.sessionId && footerId && entry.sessionId !== footerId) continue;
+        const sessionId = footerId ?? entry.sessionId;
         // Preserve observed or explicitly linked daemon sessions; native daemon
         // ownership cannot identify a terminal attachment.
         if (!sessionId) {
@@ -545,17 +571,18 @@ function refreshDiscovery(diagnostic = false): Promise<void> {
           if (diagnostic) output.appendLine(`Capture discovery: terminal PID ${terminalPid} session verification failed: ${error instanceof Error ? error.name : "unknown"}.`);
           continue;
         }
-        if (!session || path.normalize(session.cwd) !== path.normalize(entry.cwd)) {
+        if (!session || (!footerId && path.normalize(session.cwd) !== path.normalize(entry.cwd))) {
           if (diagnostic) output.appendLine(`Capture discovery: terminal PID ${terminalPid} is noninteractive or its workspace differs.`);
           continue;
         }
         usedSessions.add(sessionId);
-        active.cwd = entry.cwd;
+        if (activeExecutions.get(terminal) !== active || (footerId && (await readTerminalBuffer(terminal))?.footerId !== footerId)) continue;
+        active.cwd = session.cwd;
         active.terminalProcessId = terminalPid;
         active.sessionId = sessionId;
         active.codexProcessId = entry.processId;
         active.discovered = true;
-        output.appendLine(`Identified Unix Codex PID ${entry.processId} as session ${sessionId} in ${entry.cwd}.`);
+        output.appendLine(`Identified Unix Codex PID ${entry.processId} as session ${sessionId} via ${footerId ? "live Codex footer" : "writer lock"}.`);
       }
       queueHeartbeat();
       return;

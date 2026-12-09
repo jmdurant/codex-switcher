@@ -2,7 +2,7 @@
   "name": "ai-account-switcher-resume",
   "displayName": "AI Account Switcher Resume",
   "description": "Resumes Codex, Claude Code, and agy integrated-terminal sessions after AI Account Switcher changes profiles.",
-  "version": "0.2.36",
+  "version": "0.2.39",
   "publisher": "jmdurant",
   "private": true,
   "engines": {
@@ -30,6 +30,12 @@
       {
         "title": "Terminal recovery",
         "properties": {
+          "aiAccountSwitcherResume.requestCodexStatus": {
+            "type": "boolean",
+            "default": false,
+            "scope": "window",
+            "description": "Allow the extension to open /status in an unlinked Codex terminal to read its session ID. By default, session discovery only observes existing evidence."
+          },
           "aiAccountSwitcherResume.capacityRetry": {
             "type": "string",
             "enum": [

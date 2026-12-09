@@ -174,10 +174,17 @@ whether one owns an exact writer lock, and whether the session verifies. These
 diagnostics omit credential values and command text. An installed extension
 update takes effect after the editor window reloads.
 
-Version 0.2.30 automatically identifies unlinked macOS and Linux Codex terminals,
+Codex can publish its exact thread ID to the integrated terminal footer. Set
+`tui.status_line` in the Codex config to put `"thread-id"` first, followed by
+your usual footer items. The companion reads that ID beneath the live composer
+and verifies the conversation with Codex. This works for a new or resumed
+thread without opening the status panel.
+
+Session discovery observes unlinked macOS and Linux Codex terminals,
 including terminals restored after an editor reload, through a silent output
 stream. It maintains an in-memory terminal screen and recognizes empty composers
-from the cursor position and dim placeholder styling. It requests `/status` only
+from the cursor position and dim placeholder styling. Automatic `/status` input is off by default.
+If you enable **Request Codex Status** in editor settings, it requests `/status` only
 from a stable empty composer, checks the echoed command before Enter, and verifies
 the fresh Session ID and working directory against the running daemon. It opens
 no Accessible View, changes no focus or selection, and uses no clipboard.

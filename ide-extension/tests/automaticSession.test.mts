@@ -16,34 +16,34 @@ test("automatically identifies a restored terminal through silent output and ver
     valid: () => true, read: async () => state,
     status: () => {sent.push("/status");state=slash;}, enter: () => {sent.push("enter");state=status;},
     verify: async value => value===id,wait:async()=>{},
-  }),id);
+  },true),id);
   assert.deepEqual(sent,["/status","enter"]);
 });
 
 test("typed input or missing output never receives automatic input", async () => {
   for(const state of [typed,undefined]) {
     let sent=false;
-    await identifyAutomaticSession({valid:()=>true,read:async()=>state,status:()=>{sent=true;},enter:()=>{sent=true;},verify:async()=>true,wait:async()=>{}});
+    await identifyAutomaticSession({valid:()=>true,read:async()=>state,status:()=>{sent=true;},enter:()=>{sent=true;},verify:async()=>true,wait:async()=>{}},true);
     assert.equal(sent,false);
   }
 });
 
 test("input changed before status submission cancels Enter",async()=>{
   let state=idle,entered=false;
-  await identifyAutomaticSession({valid:()=>true,read:async()=>state,status:()=>{state=typed;},enter:()=>{entered=true;},verify:async()=>true,wait:async()=>{}});
+  await identifyAutomaticSession({valid:()=>true,read:async()=>state,status:()=>{state=typed;},enter:()=>{entered=true;},verify:async()=>true,wait:async()=>{}},true);
   assert.equal(entered,false);
 });
 
 test("a live user-requested status links without sending another command",async()=>{
   let sent=false;
-  assert.equal(await identifyAutomaticSession({valid:()=>true,read:async()=>status,status:()=>{sent=true;},enter:()=>{sent=true;},verify:async()=>true,wait:async()=>{}}),id);
+  assert.equal(await identifyAutomaticSession({valid:()=>true,read:async()=>status,status:()=>{sent=true;},enter:()=>{sent=true;},verify:async()=>true,wait:async()=>{}},true),id);
   assert.equal(sent,false);
 });
 
 test("workspace verification and terminal validity are required for every binding",async()=>{
   for(const change of ["foreign","replaced"]){
     let valid=true;
-    assert.equal(await identifyAutomaticSession({valid:()=>valid,read:async()=>status,status:()=>{},enter:()=>{},verify:async()=>{if(change==='replaced')valid=false;return change!=='foreign';},wait:async()=>{}}),undefined);
+    assert.equal(await identifyAutomaticSession({valid:()=>valid,read:async()=>status,status:()=>{},enter:()=>{},verify:async()=>{if(change==='replaced')valid=false;return change!=='foreign';},wait:async()=>{}},true),undefined);
   }
 });
 
@@ -77,7 +77,7 @@ test("a newly observed status with split ANSI output is read without editor UI",
 
 test("changing agent output does not block /status while the composer is empty",async()=>{
   let reads=0,state=idle;
-  assert.equal(await identifyAutomaticSession({valid:()=>true,read:async()=>{reads++;return state===idle ? {...idle,text:'agent output '+reads}:state;},status:()=>{state=slash;},enter:()=>{state=status;},verify:async()=>true,wait:async()=>{}}),id);
+  assert.equal(await identifyAutomaticSession({valid:()=>true,read:async()=>{reads++;return state===idle ? {...idle,text:'agent output '+reads}:state;},status:()=>{state=slash;},enter:()=>{state=status;},verify:async()=>true,wait:async()=>{}},true),id);
 });
 
 test("alternate-screen cursor-positioned status rows identify the session", async () => {
@@ -89,5 +89,59 @@ test("alternate-screen cursor-positioned status rows identify the session", asyn
     assert.equal(result.statusRevision, 1);
     assert.equal(result.composer, "empty");
     assert.equal((await screen.snapshot()).statusRevision, 1, "reading the same frame is not new evidence");
+  } finally { screen.dispose(); }
+});
+
+test("Codex tabbed status reveals its session and closes only the panel opened by the probe", async () => {
+  const screen = new TerminalScreen(120, 24);
+  const sent: string[] = [];
+  const tabs = ["Overview", "Configuration", "Session"] as const;
+  let index = 0;
+  function panel() {
+    const labels = tabs.map((tab, n) => index === n ? "\x1b[1;4m" + tab + "\x1b[0m" : tab);
+    screen.write("\x1b[2J\x1b[H>_ Session status\r\n" + labels.join("   ") +
+      "\r\n" + (index === 2 ? "Session: " + id : "Server: Local") +
+      "\r\n←/→ tabs · ↑/↓/j/k select · c copy all · esc close");
+  }
+  try {
+    screen.write("\x1b[H› \x1b[2mAsk anything\x1b[0m\x1b[1;3H");
+    const result = await identifyAutomaticSession({
+      valid: () => true, read: () => screen.snapshot(), wait: async () => {},
+      status: () => { sent.push("status"); screen.write("\x1b[2J\x1b[H› /status"); },
+      enter: () => { sent.push("enter"); panel(); },
+      nextTab: () => { sent.push("right"); index++; panel(); },
+      closePanel: () => { sent.push("esc"); },
+      verify: async value => value === id,
+    }, true);
+    assert.equal(result, id);
+    assert.deepEqual(sent, ["status", "enter", "right", "right", "esc"]);
+    sent.length = 0;
+    assert.equal(await identifyAutomaticSession({
+      valid: () => true, read: () => screen.snapshot(), wait: async () => {},
+      verify: async value => value === id,
+      status: () => sent.push("status"), enter: () => sent.push("enter"),
+      closePanel: () => sent.push("esc"),
+    }), id);
+    assert.deepEqual(sent, []);
+  } finally { screen.dispose(); }
+});
+
+test("default discovery sends no keys even at a fresh empty prompt", async () => {
+  const unexpected = () => assert.fail("passive discovery sent input");
+  const terminal = { valid: () => true, status: unexpected, enter: unexpected,
+    nextTab: unexpected, closePanel: unexpected, wait: async () => {}, verify: async (value: string) => value === id };
+  assert.equal(await identifyAutomaticSession({...terminal, read: async () => idle}), undefined);
+  assert.equal(await identifyAutomaticSession({...terminal, read: async () => status}), id);
+});
+
+test("only the live footer below the Codex composer identifies a thread", async () => {
+  const screen = new TerminalScreen(120, 24);
+  try {
+    screen.write(`\x1b[H  ${id} · old output\r\n› ${id}\x1b[2;3H`);
+    assert.equal((await screen.snapshot()).footerId, undefined);
+    screen.write(`\x1b[4;1H  ${id} · model · cwd\x1b[2;3H`);
+    assert.equal((await screen.snapshot()).footerId, id);
+    screen.write("\x1b[2J\x1b[H› draft\r\nordinary output\r\n" + id + " · workspace\x1b[1;4H");
+    assert.equal((await screen.snapshot()).footerId, undefined);
   } finally { screen.dispose(); }
 });

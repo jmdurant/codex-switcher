@@ -1,13 +1,15 @@
 import * as xterm from "@xterm/headless";
 import type { Terminal as XtermTerminal } from "@xterm/headless";
-import { sessionIdFromStatus } from "./goal.ts";
+import { SESSION_ID, sessionIdFromStatus } from "./goal.ts";
 
 export interface TerminalSnapshot {
   text: string;
   composer: "empty" | "status" | "other";
   composerReason?: string;
   statusId?: string;
+  footerId?: string;
   statusRevision: number;
+  statusTab?: "Overview" | "Configuration" | "Session";
 }
 
 /** In-memory rendering of the output stream; never opens editor UI or stores text. */
@@ -47,7 +49,33 @@ export class TerminalScreen {
       this.statusId = renderedId;
       this.statusRevision++;
     }
+    // Codex 0.174 displays the session ID on the third tab. Only recognize
+    // the current viewport, with the panel title, footer, and selected tab.
+    const viewport = lines.slice(-this.terminal.rows);
+    let statusTab: TerminalSnapshot["statusTab"];
+    if (viewport.some(row => /^\s*>_ Session status\b/.test(row)) &&
+        viewport.some(row => /←\/→ tabs.*esc close/i.test(row))) {
+      const index = viewport.findIndex(row => /^\s*Overview\s+Configuration\s+Session\s*$/.test(row));
+      if (index >= 0) {
+        const tabs = buffer.getLine(buffer.length - viewport.length + index);
+        const selected = (["Overview", "Configuration", "Session"] as const).filter(
+          tab => tabs?.getCell(viewport[index].indexOf(tab))?.isUnderline());
+        if (selected.length === 1) statusTab = selected[0];
+      }
+    }
     const line = buffer.getLine(buffer.baseY + buffer.cursorY);
+    // Read only the live Codex footer beneath the composer cursor. UUIDs in
+    // command output, user input, and scrollback are not terminal identities.
+    let footerId: string | undefined;
+    if (/^\s*› /.test(line?.translateToString(true) ?? "")) {
+      for (let offset = 1; offset <= 3 && buffer.cursorY + offset < this.terminal.rows; offset++) {
+        const row = buffer.getLine(buffer.baseY + buffer.cursorY + offset)?.translateToString(true).trim();
+        if (!row) continue;
+        const first = row.split(/\s+·\s+/)[0];
+        if (SESSION_ID.test(first)) footerId = first.toLowerCase();
+        break;
+      }
+    }
     const prefix = line?.translateToString(false, 0, buffer.cursorX) ?? "";
     const suffix = line?.translateToString(true, buffer.cursorX) ?? "";
     let composer: TerminalSnapshot["composer"] = "other";
@@ -64,7 +92,7 @@ export class TerminalScreen {
       else composerReason = "visible_input_at_cursor";
     }
     if (/^\s*› \/status$/.test(prefix) && !suffix.trim()) composer = "status";
-    return {text, composer, composerReason, statusId: this.statusId, statusRevision: this.statusRevision};
+    return {text, composer, composerReason, statusTab, footerId, statusId: this.statusId, statusRevision: this.statusRevision};
   }
   dispose(): void { void this.pending.then(() => this.terminal.dispose()); }
 }
