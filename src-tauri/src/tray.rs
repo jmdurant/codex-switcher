@@ -6,7 +6,7 @@ use std::sync::{
 use std::time::Duration;
 
 use tauri::{
-    menu::{CheckMenuItemBuilder, Menu, MenuItemBuilder, PredefinedMenuItem, Submenu},
+    menu::{CheckMenuItemBuilder, Menu, MenuItemBuilder, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, PhysicalPosition, Runtime, WebviewUrl, WebviewWindowBuilder,
     WindowEvent,
@@ -299,7 +299,7 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>, store: &AccountsStore) -> tauri::R
 #[cfg(target_os = "macos")]
 fn append_dock_settings_menu<R: Runtime>(app: &AppHandle<R>, menu: &Menu<R>) -> tauri::Result<()> {
     let settings = load_app_settings().unwrap_or_default();
-    let dock_settings = Submenu::with_items(
+    let dock_settings = tauri::menu::Submenu::with_items(
         app,
         "Dock Icon",
         true,
@@ -710,69 +710,82 @@ pub(crate) fn refresh_claude_usage<R: Runtime>(app: AppHandle<R>) {
 fn append_claude_usage<R: Runtime>(app: &AppHandle<R>, menu: &Menu<R>) -> tauri::Result<()> {
     let cache = CLAUDE_USAGE.lock().ok();
     let state = cache.as_deref().and_then(Option::as_ref);
-    let title = state.and_then(|view| view.current_email.as_deref())
-        .map_or_else(|| "Claude Code".to_owned(), |email| format!("Claude Code · {email}"));
-    let provider = Submenu::with_items(app, menu_label(&title), true, &[])?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
-    let now = chrono::Utc::now().timestamp();
-    if let Some(usage) = state.and_then(|view| view.usage.as_ref()) {
-        for (id, name, window) in [("five-hour", "5-hour", &usage.five_hour), ("weekly", "Weekly", &usage.seven_day)] {
-            if let Some(window) = window.as_ref().filter(|v| v.resets_at > now) {
-                let stale = now.saturating_sub(usage.observed_at) > 300;
-                let label = format!("{name}: {:.0}% left{}", 100.0 - window.used_percent, if stale { " (last reported)" } else { "" });
-                provider.append(&MenuItemBuilder::with_id(format!("claude:manage:quota:{id}"), label).build(app)?)?;
+    menu.append(&MenuItemBuilder::with_id("claude:manage", "Claude Code").build(app)?)?;
+    if let Some(view) = state {
+        if !view.accounts.iter().any(|account| account.matches_login) {
+            if let Some(email) = &view.current_email {
+                let label = claude_account_label(email, view.usage.as_ref());
+                menu.append(&CheckMenuItemBuilder::with_id("claude:manage:current", menu_label(&label)).checked(true).build(app)?)?;
             }
         }
-    }
-    if let Some(view) = state {
-        if !view.accounts.is_empty() { provider.append(&PredefinedMenuItem::separator(app)?)?; }
         for account in &view.accounts {
             let active = account.matches_login;
-            let label = if account.needs_login { format!("{} · sign in again", account.name) } else { account.name.clone() };
+            let mut label = claude_account_label(&account.name, account.usage.as_ref());
+            if account.needs_login { label.push_str(" · sign in again"); }
             let id = if active || account.needs_login { format!("claude:manage:{}", account.id) } else { format!("claude:account:{}", account.id) };
-            provider.append(&CheckMenuItemBuilder::with_id(id, menu_label(&label)).checked(active).build(app)?)?;
+            menu.append(&CheckMenuItemBuilder::with_id(id, menu_label(&label)).checked(active).build(app)?)?;
         }
     }
-    provider.append(&MenuItemBuilder::with_id("claude:manage", "Manage Claude accounts…").build(app)?)?;
-    menu.append(&provider)?;
     Ok(())
+}
+
+fn claude_account_label(name: &str, usage: Option<&crate::auth::claude_usage::ClaudeUsage>) -> String {
+    let mut label = name.to_owned();
+    if let Some(usage) = usage {
+        let now = chrono::Utc::now().timestamp();
+        for (period, window) in [("5h", &usage.five_hour), ("Week", &usage.seven_day)] {
+            if let Some(window) = window.as_ref().filter(|window| window.resets_at > now) {
+                label.push_str(&format!(" · {period}:{:.0}%", 100.0 - window.used_percent));
+            }
+        }
+        if label != name && now.saturating_sub(usage.observed_at) > 300 { label.push_str(" (last reported)"); }
+    }
+    label
 }
 
 fn append_agy_usage<R: Runtime>(app: &AppHandle<R>, menu: &Menu<R>) -> tauri::Result<()> {
     menu.append(&PredefinedMenuItem::separator(app)?)?;
+    menu.append(&MenuItemBuilder::with_id("agy:manage", "agy").build(app)?)?;
     let cache = AGY_USAGE.lock().ok();
     let usage = cache.as_ref().and_then(|cache| cache.report.as_ref()).and_then(|report| report.as_ref().ok());
     let email = usage.and_then(|report| report.email.as_deref());
-    let title = email.map_or_else(|| "agy".to_owned(), |email| format!("agy · {email}"));
-    let provider = Submenu::with_items(app, menu_label(&title), true, &[])?;
-    if let Some(usage) = usage {
-        for (id, label) in [
-            ("gemini", agy_quota_label("Gemini", usage.gemini.as_ref())),
-            ("claude-gpt", agy_quota_label("Claude and GPT", usage.claude_and_gpt.as_ref())),
-        ] {
-            provider.append(&MenuItemBuilder::with_id(format!("agy:manage:quota:{id}"), menu_label(&label)).build(app)?)?;
-        }
-    }
+    let mut matched = false;
     if let Some(cache) = cache.as_ref() {
-        if !cache.accounts.is_empty() { provider.append(&PredefinedMenuItem::separator(app)?)?; }
         for account in &cache.accounts {
-            let active = email.is_some() && account.email.as_deref() == email;
+            let active = email.zip(account.email.as_deref()).is_some_and(|(live, saved)| live.eq_ignore_ascii_case(saved));
+            matched |= active;
+            let label = agy_account_label(&account.name, usage.filter(|_| active));
             let id = if active { format!("agy:manage:{}", account.id) } else { format!("agy:account:{}", account.id) };
-            provider.append(&CheckMenuItemBuilder::with_id(id, menu_label(&account.name)).checked(active).build(app)?)?;
+            menu.append(&CheckMenuItemBuilder::with_id(id, menu_label(&label)).checked(active).build(app)?)?;
         }
     }
-    provider.append(&MenuItemBuilder::with_id("agy:manage", "Manage agy accounts…").build(app)?)?;
-    menu.append(&provider)?;
+    if !matched {
+        if let Some(report) = usage {
+            let label = agy_account_label(email.unwrap_or("Current login"), Some(report));
+            menu.append(&CheckMenuItemBuilder::with_id("agy:manage:current", menu_label(&label)).checked(true).build(app)?)?;
+        }
+    }
     Ok(())
 }
 
-fn agy_quota_label(name: &str, group: Option<&AgyQuotaGroup>) -> String {
-    let remaining = |window: Option<&crate::auth::antigravity_cli::AgyQuotaWindow>| {
-        window.map_or("—".into(), |value| format!("{}%", value.remaining_percent))
-    };
-    let five_hour = remaining(group.and_then(|value| value.five_hour.as_ref()));
-    let weekly = remaining(group.and_then(|value| value.weekly.as_ref()));
-    format!("{name} · 5h {five_hour} left · Week {weekly} left")
+fn agy_account_label(name: &str, usage: Option<&AgyUsageInfo>) -> String {
+    let mut label = name.to_owned();
+    if let Some(usage) = usage {
+        for (pool, group) in [("Gemini", &usage.gemini), ("Claude/GPT", &usage.claude_and_gpt)] {
+            if let Some(group) = group {
+                label.push_str(&agy_quota_label(pool, group));
+            }
+        }
+    }
+    label
+}
+
+fn agy_quota_label(pool: &str, group: &AgyQuotaGroup) -> String {
+    let windows: Vec<_> = [("5h", &group.five_hour), ("Week", &group.weekly)].into_iter()
+        .filter_map(|(period, window)| window.as_ref().map(|w| format!("{period}:{}%", w.remaining_percent)))
+        .collect();
+    if windows.is_empty() { String::new() } else { format!(" · {pool} {}", windows.join(" ")) }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -912,7 +925,7 @@ mod tests {
             }),
             five_hour: None,
         };
-        assert_eq!(agy_quota_label("Gemini", Some(&group)), "Gemini · 5h — left · Week 0% left");
+        assert_eq!(agy_quota_label("Gemini", &group), " · Gemini Week:0%");
     }
 
     #[test]

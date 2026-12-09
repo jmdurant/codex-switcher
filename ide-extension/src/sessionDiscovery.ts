@@ -163,3 +163,54 @@ export async function discoverUnixCodexProcesses(
   }
   return result;
 }
+
+async function linuxStat(pid: number) {
+  const stat = await fs.readFile(`/proc/${pid}/stat`, "utf8");
+  const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+  return { parent: Number(fields[1]), group: Number(fields[2]), tty: Number(fields[4]),
+    foreground: Number(fields[5]), start: fields[19] };
+}
+
+async function agyLockedConversation(pid: number): Promise<string | undefined> {
+  const proc = `/proc/${pid}`;
+  const ids = new Set<string>();
+  for (const fd of await fs.readdir(path.join(proc, "fd"))) {
+    const file = await fs.readlink(path.join(proc, "fd", fd)).catch(() => "");
+    if (path.basename(path.dirname(file)) !== "presence" || !file.endsWith(".lock")) continue;
+    const id = path.basename(file, ".lock");
+    if (!SESSION_ID.test(id)) continue;
+    const info = await fs.readFile(path.join(proc, "fdinfo", fd), "utf8").catch(() => "");
+    if (!info.split("\n").some(line => line.startsWith("lock:") && line.trim().split(/\s+/)[5] === String(pid))) continue;
+    const db = path.join(path.dirname(path.dirname(file)), "conversations", id + ".db");
+    if ((await fs.stat(db).catch(() => undefined))?.isFile()) ids.add(id.toLowerCase());
+  }
+  return ids.size === 1 ? [...ids][0] : undefined;
+}
+
+/** Read the foreground job directly from the terminal's controlling tty. */
+export async function linuxProviderForTerminal(terminalPid: number, claudeConfig: string) {
+  if (process.platform !== "linux") return undefined;
+  try {
+    const shell = await linuxStat(terminalPid);
+    const pid = shell.foreground;
+    if (!shell.tty || pid <= 1) return undefined;
+    const job = await linuxStat(pid);
+    if (job.tty !== shell.tty || job.group !== pid || job.foreground !== pid) return undefined;
+    let ancestor = pid;
+    for (let depth = 0; ancestor !== terminalPid && ancestor > 1 && depth < 32; depth++) {
+      ancestor = (await linuxStat(ancestor)).parent;
+    }
+    if (ancestor !== terminalPid) return undefined;
+    const proc = `/proc/${pid}`;
+    const tool = (await fs.readFile(path.join(proc, "comm"), "utf8")).trim();
+    if (tool !== "agy" && tool !== "claude") return undefined;
+    const cwd = await fs.readlink(path.join(proc, "cwd"));
+    const argv = (await fs.readFile(path.join(proc, "cmdline"), "utf8")).split("\0");
+    argv.pop(); // Linux terminates the last argument with NUL.
+    if (path.basename(argv[0]) !== tool) return undefined;
+    const sessionId = tool === "agy" ? await agyLockedConversation(pid)
+      : await claudeSessionForTerminal(claudeConfig, terminalPid, cwd);
+    if ((await linuxStat(pid)).start !== job.start || (await linuxStat(terminalPid)).foreground !== pid) return undefined;
+    return { tool, pid, cwd, argv, sessionId } as const;
+  } catch { return undefined; } // A process or terminal may have just closed.
+}

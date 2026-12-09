@@ -111,6 +111,7 @@ pub fn run() {
             commands::claude::refresh_claude_tray,
             commands::claude::capture_claude_account,
             commands::claude::switch_claude_account,
+            commands::provider_switch::switch_running_provider_account,
             commands::claude::auto_switch_claude_account,
             commands::antigravity::auto_switch_agy_account,
             commands::antigravity::get_agy_usage,

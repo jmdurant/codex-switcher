@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011">
   <Metadata>
-    <Identity Language="en-US" Id="ai-account-switcher-resume" Version="0.2.39" Publisher="jmdurant" />
+    <Identity Language="en-US" Id="ai-account-switcher-resume" Version="0.2.40" Publisher="jmdurant" />
     <DisplayName>AI Account Switcher Resume</DisplayName>
     <Description xml:space="preserve">Resume Codex, Claude Code, and agy integrated-terminal sessions after profile switches.</Description>
     <Tags>codex,claude,agy,terminal,accounts</Tags>

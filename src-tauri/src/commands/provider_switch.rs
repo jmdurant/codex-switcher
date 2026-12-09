@@ -1,0 +1,309 @@
+//! Manual switch for a running Claude or agy CLI. The desktop UI and tray
+//! share this path. Standalone terminals and editor processes block closure.
+use super::{account::SWITCH_SEQUENCE_LOCK, ide_bridge, process};
+use crate::auth::{antigravity, antigravity_cli, claude};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use std::collections::{BTreeMap, HashSet};
+
+use crate::auth::provider_login::ProviderLogin as Provider;
+
+impl Provider {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Agy => "agy",
+        }
+    }
+
+    fn jobs(self) -> Result<BTreeMap<u32, String>> {
+        let pids = match self {
+            Self::Claude => claude::running_pids()?,
+            Self::Agy => {
+                let blockers = antigravity_cli::switch_blockers()?;
+                if let Some((pid, _)) = blockers.iter().find(|(_, cli)| !cli) {
+                    bail!("Antigravity IDE (PID {pid}) is using the shared login. Close the IDE before switching agy accounts.");
+                }
+                blockers.into_iter().map(|(pid, _)| pid).collect()
+            }
+        };
+        pids.into_iter()
+            .map(|pid| {
+                #[cfg(target_os = "linux")]
+                let start = {
+                    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                        .context("Process list changed. Retry the switch.")?;
+                    stat.rsplit_once(')')
+                        .and_then(|(_, fields)| fields.split_whitespace().nth(19))
+                        .context("Could not verify the provider process lifetime")?
+                        .to_owned()
+                };
+                #[cfg(not(target_os = "linux"))]
+                let start = String::new();
+                Ok((pid, start))
+            })
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_conversation(self, pid: u32, id: uuid::Uuid, start: &str) -> Result<()> {
+        let verified = match self {
+            Self::Claude => {
+                let path = claude::ClaudePaths::current()?
+                    .config
+                    .join("sessions")
+                    .join(format!("{pid}.json"));
+                let session: serde_json::Value = serde_json::from_slice(
+                    &std::fs::read(path).context("Claude session registration is unavailable")?,
+                )?;
+                session["pid"].as_u64() == Some(u64::from(pid))
+                    && session["sessionId"].as_str().and_then(|s| s.parse().ok()) == Some(id)
+                    && (session["procStart"].as_str() == Some(start)
+                        || session["procStart"]
+                            .as_u64()
+                            .is_some_and(|n| n.to_string() == start))
+            }
+            Self::Agy => {
+                let mut locks = Vec::new();
+                for entry in std::fs::read_dir(format!("/proc/{pid}/fd"))? {
+                    let fd = entry?;
+                    let Ok(file) = std::fs::read_link(fd.path()) else {
+                        continue;
+                    };
+                    if !file.parent().is_some_and(|p| p.ends_with("presence"))
+                        || file.extension().is_none_or(|ext| ext != "lock")
+                    {
+                        continue;
+                    }
+                    let Some(session) = file
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .and_then(|s| s.parse::<uuid::Uuid>().ok())
+                    else {
+                        continue;
+                    };
+                    let info = std::fs::read_to_string(
+                        std::path::Path::new(&format!("/proc/{pid}/fdinfo")).join(fd.file_name()),
+                    )?;
+                    if info.lines().any(|line| {
+                        line.starts_with("lock:")
+                            && line
+                                .split_whitespace()
+                                .nth(5)
+                                .and_then(|s| s.parse::<u32>().ok())
+                                == Some(pid)
+                    }) {
+                        locks.push(session);
+                    }
+                }
+                locks == [id]
+            }
+        };
+        ensure!(
+            verified,
+            "Could not verify the current conversation for {} PID {pid}.",
+            self.name()
+        );
+        Ok(())
+    }
+
+    fn validate(self, id: &str) -> Result<()> {
+        match self {
+            Self::Claude => claude::validate_switch_target(id),
+            Self::Agy => antigravity::validate_agy_switch_target(id),
+        }
+    }
+
+    fn activate(self, id: &str) -> Result<()> {
+        match self {
+            Self::Claude => claude::switch(id),
+            Self::Agy => antigravity::switch_antigravity_account(id, false).map(|_| ()),
+        }
+    }
+}
+
+fn match_terminals(
+    pids: impl Iterator<Item = u32>,
+    terminals: &[u32],
+    mut owns: impl FnMut(u32, u32) -> Result<bool>,
+) -> Result<Vec<(u32, u32)>> {
+    let mut pairs = Vec::new();
+    for pid in pids {
+        let mut matches = Vec::new();
+        for &terminal in terminals {
+            if owns(pid, terminal)? {
+                matches.push(terminal);
+            }
+        }
+        ensure!(matches.len() == 1, "PID {pid} has no unique linked IDE terminal. Close its terminal or background session before switching.");
+        let terminal = matches[0];
+        ensure!(
+            !pairs.iter().any(|&(_, t)| t == terminal),
+            "Multiple running sessions share terminal PID {terminal}. Close them manually."
+        );
+        pairs.push((pid, terminal));
+    }
+    ensure!(
+        pairs.len() == terminals.len(),
+        "The running sessions changed during capture. Retry the switch."
+    );
+    Ok(pairs)
+}
+
+#[tauri::command]
+pub async fn switch_running_provider_account(
+    app: tauri::AppHandle,
+    provider: Provider,
+    account_id: String,
+) -> Result<String, String> {
+    let result = coordinated(provider, account_id)
+        .await
+        .map_err(|e| format!("{e:#}"));
+    match provider {
+        Provider::Claude => crate::tray::refresh_claude_usage(app),
+        Provider::Agy => crate::tray::refresh_agy_usage(app),
+    }
+    result
+}
+
+async fn coordinated(provider: Provider, account_id: String) -> Result<String> {
+    let _guard = SWITCH_SEQUENCE_LOCK.lock().await;
+    let _process_guard = crate::auth::operation::lock_file(
+        &crate::auth::get_config_dir()?.join("switch-sequence.lock"),
+    )?;
+    let target = account_id.clone();
+    let before = tokio::task::spawn_blocking(move || {
+        provider.validate(&target)?;
+        provider.jobs()
+    })
+    .await??;
+    if before.is_empty() {
+        tokio::task::spawn_blocking(move || provider.activate(&account_id)).await??;
+        return Ok("Account switched.".into());
+    }
+    let preparation = ide_bridge::prepare_ide_resume(provider.name().into())
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let request = preparation.request_id.context(format!("No linked {} IDE session. Close the running standalone terminals or link them in a supported IDE before switching.", provider.name()))?;
+    let mut stopped = Vec::new();
+    let result: Result<()> = async {
+        ensure!(
+            preparation.diagnostics.is_empty(),
+            "{}",
+            preparation.diagnostics.join(" ")
+        );
+        let sessions = ide_bridge::captured_terminal_sessions(&request, provider.name())?;
+        ensure!(
+            sessions
+                .iter()
+                .map(|(_, id)| id)
+                .collect::<HashSet<_>>()
+                .len()
+                == sessions.len(),
+            "Multiple terminals are attached to the same conversation."
+        );
+        let terminals: Vec<_> = sessions.iter().map(|(pid, _)| *pid).collect();
+        ensure!(
+            terminals.len() == preparation.captured_sessions,
+            "Could not verify every captured conversation."
+        );
+        let (closed, result) = tokio::task::spawn_blocking(move || {
+            let mut closed = Vec::new();
+            let result = (|| -> Result<()> {
+                let mut remaining = before;
+                let owns = |pid, terminal| {
+                    process::captured_terminals_cover(&[pid], &[terminal])
+                        .map_err(anyhow::Error::msg)
+                };
+                let pairs = match_terminals(remaining.keys().copied(), &terminals, owns)?;
+                #[cfg(target_os = "linux")]
+                let verify = |pid: u32, terminal: u32, jobs: &BTreeMap<u32, String>| {
+                    let id = sessions
+                        .iter()
+                        .find(|(t, _)| *t == terminal)
+                        .context("Missing terminal capture")?
+                        .1;
+                    provider.verify_conversation(
+                        pid,
+                        id,
+                        jobs.get(&pid).context("Missing process lifetime")?,
+                    )
+                };
+                #[cfg(target_os = "linux")]
+                for &(pid, terminal) in &pairs {
+                    verify(pid, terminal, &remaining)?;
+                }
+                for (pid, terminal) in pairs {
+                    ensure!(
+                        provider.jobs()? == remaining && owns(pid, terminal)?,
+                        "Running sessions changed before closure. Retry the switch."
+                    );
+                    #[cfg(target_os = "linux")]
+                    verify(pid, terminal, &remaining)?;
+                    process::terminate_process(pid);
+                    for _ in 0..20 {
+                        if !process::process_exists(pid) {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    ensure!(
+                        !process::process_exists(pid),
+                        "Could not close {} PID {pid}.",
+                        provider.name()
+                    );
+                    closed.push(terminal);
+                    remaining.remove(&pid);
+                }
+                provider.activate(&account_id)
+            })();
+            (closed, result)
+        })
+        .await?;
+        stopped = closed;
+        result
+    }
+    .await;
+    if !stopped.is_empty() && stopped.len() != preparation.captured_sessions {
+        ide_bridge::retain_stopped_sessions(&request, &stopped)?;
+    }
+    let completion = ide_bridge::complete_ide_resume_internal(&request, !stopped.is_empty(), false)
+        .await
+        .map_err(|err| {
+            anyhow!(
+                "{}; could not release the IDE capture: {err}",
+                if result.is_ok() {
+                    "Account switched".to_owned()
+                } else {
+                    format!("{:#}", result.as_ref().unwrap_err())
+                }
+            )
+        })?;
+    result.with_context(|| {
+        if stopped.is_empty() {
+            "No sessions were stopped.".to_owned()
+        } else {
+            format!("Resume requested for {} closed sessions.", stopped.len())
+        }
+    })?;
+    let count = completion.resumed_sessions;
+    let noun = if count == 1 { "session" } else { "sessions" };
+    Ok(format!(
+        "Account switched. Resume requested for {count} linked IDE {noun}."
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn closure_requires_one_exact_terminal_for_every_process() {
+        let run = |jobs: &[u32], terminals: &[u32]| {
+            match_terminals(jobs.iter().copied(), terminals, |pid, t| Ok(pid / 10 == t))
+        };
+        assert_eq!(run(&[11, 21], &[1, 2]).unwrap(), [(11, 1), (21, 2)]);
+        assert!(run(&[11, 21], &[1]).is_err());
+        assert!(run(&[11, 12], &[1, 2]).is_err());
+        assert!(run(&[11], &[1, 1]).is_err());
+        assert!(run(&[11], &[1, 2]).is_err());
+    }
+}

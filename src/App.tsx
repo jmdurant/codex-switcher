@@ -1583,7 +1583,7 @@ function App() {
           )}
         </div>
 
-        <div className="max-w-5xl mx-auto px-6 py-4">
+        <div className="max-w-5xl xl:max-w-[120rem] mx-auto px-6 py-4">
           <div className="grid grid-cols-1 gap-3 md:grid-cols-[minmax(0,1fr)_max-content] md:items-center md:gap-4">
             <div className="flex items-center gap-3 min-w-0 flex-1">
               <div className="min-w-0">
@@ -2094,17 +2094,8 @@ function App() {
       </header>
 
       {/* Main Content */}
-      <main className="max-w-5xl mx-auto px-6 pt-4 pb-8">
+      <main className="max-w-5xl xl:max-w-[120rem] mx-auto px-6 pt-4 pb-8">
         {switchStatus && <p role="status" className="mb-4 rounded-lg border border-gray-300 px-4 py-3 text-sm dark:border-gray-700">{switchStatus}</p>}
-        <CurrentCodexLogin
-          accountsRevision={accounts.map((account) => `${account.id}:${account.is_active}`).join(",")}
-          maskedAccountIds={maskedAccounts}
-          onCaptured={async (account) => {
-            await loadAccounts(true);
-            // Capture has succeeded; usage failures belong on this account's card.
-            await refreshSingleUsage(account.id).catch(() => {});
-          }}
-        />
         <QuotaSettings
           accounts={accounts}
           open={quotaSettingsOpen}
@@ -2123,265 +2114,279 @@ function App() {
             try { localStorage.setItem("ai-account-switcher.auto-quota-selection-v2", String(enabled)); } catch {}
           }}
         />
-        <QuotaOptions
-          accounts={accounts}
-          maskedAccountIds={maskedAccounts}
-          busy={switchingId !== null || isForceClosingCodex || forceCloseConfirmOpen || autoQuota.switching}
-          autoEnabled={autoQuotaEnabled}
-          autoPolicy={autoQuotaPolicy}
-          autoStatus={autoQuota.status}
-          onSwitch={async (accountId) => {
-            const latest = await checkProcesses();
-            if (!latest) throw new Error("Could not check running Codex sessions. Try again.");
-            if (!latest.can_switch) {
-              setPendingTraySwitchAccountId(accountId);
-              setForceCloseConfirmOpen(true);
-              return;
-            }
-            await handleSwitch(accountId);
-          }}
-        />
-        {loading && accounts.length === 0 ? (
-          <div className="flex flex-col items-center justify-center py-20">
-            <div className="animate-spin h-10 w-10 border-2 border-gray-900 dark:border-gray-100 border-t-transparent rounded-full mb-4"></div>
-            <p className="text-gray-500 dark:text-gray-400">Loading accounts...</p>
-          </div>
-        ) : error ? (
-          <div className="text-center py-20">
-            <div className="text-red-600 dark:text-red-300 mb-2">Failed to load accounts</div>
-            <p className="text-sm text-gray-500 dark:text-gray-400">{error}</p>
-          </div>
-        ) : accounts.length === 0 ? (
-          <div className="text-center py-20">
-            <div className="h-16 w-16 rounded-2xl bg-gray-100 dark:bg-gray-800 flex items-center justify-center mx-auto mb-4">
-              <span className="text-3xl">👤</span>
-            </div>
-            <h2 className="text-xl font-semibold text-gray-900 dark:text-gray-100 mb-2">
-              No accounts yet
-            </h2>
-            <p className="text-gray-500 dark:text-gray-400 mb-6">
-              Add your first Codex account to get started
-            </p>
-            <button
-              onClick={() => setIsAddModalOpen(true)}
-              className="px-6 py-3 text-sm font-medium rounded-lg bg-gray-900 hover:bg-gray-800 dark:bg-gray-100 dark:hover:bg-gray-200 text-white dark:text-gray-900 transition-colors"
-            >
-              Add Account
-            </button>
-          </div>
-        ) : (
-          <div className="space-y-4">
-            {hasNoMatchingAccounts && (
-              <div className="rounded-2xl border border-dashed border-gray-300 px-6 py-12 text-center dark:border-gray-700">
-                <h2 className="text-base font-semibold text-gray-900 dark:text-gray-100">
-                  No matching accounts
-                </h2>
-                <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
-                  Try a different account name or email address.
-                </p>
+        <div className="grid grid-cols-1 items-start xl:grid-flow-col xl:auto-cols-fr xl:grid-cols-none xl:gap-6">
+          <section aria-labelledby="codex-heading" className="min-w-0">
+            <h2 id="codex-heading" className="mb-4 text-lg font-semibold text-gray-900 dark:text-gray-100">Codex</h2>
+            <CurrentCodexLogin
+              accountsRevision={accounts.map((account) => `${account.id}:${account.is_active}`).join(",")}
+              maskedAccountIds={maskedAccounts}
+              onCaptured={async (account) => {
+                await loadAccounts(true);
+                // Capture has succeeded; usage failures belong on this account's card.
+                await refreshSingleUsage(account.id).catch(() => {});
+              }}
+            />
+            <QuotaOptions
+              accounts={accounts}
+              maskedAccountIds={maskedAccounts}
+              busy={switchingId !== null || isForceClosingCodex || forceCloseConfirmOpen || autoQuota.switching}
+              autoEnabled={autoQuotaEnabled}
+              autoPolicy={autoQuotaPolicy}
+              autoStatus={autoQuota.status}
+              onSwitch={async (accountId) => {
+                const latest = await checkProcesses();
+                if (!latest) throw new Error("Could not check running Codex sessions. Try again.");
+                if (!latest.can_switch) {
+                  setPendingTraySwitchAccountId(accountId);
+                  setForceCloseConfirmOpen(true);
+                  return;
+                }
+                await handleSwitch(accountId);
+              }}
+            />
+            {loading && accounts.length === 0 ? (
+              <div className="flex flex-col items-center justify-center py-20">
+                <div className="animate-spin h-10 w-10 border-2 border-gray-900 dark:border-gray-100 border-t-transparent rounded-full mb-4"></div>
+                <p className="text-gray-500 dark:text-gray-400">Loading accounts...</p>
               </div>
-            )}
+            ) : error ? (
+              <div className="text-center py-20">
+                <div className="text-red-600 dark:text-red-300 mb-2">Failed to load accounts</div>
+                <p className="text-sm text-gray-500 dark:text-gray-400">{error}</p>
+              </div>
+            ) : accounts.length === 0 ? (
+              <div className="text-center py-20">
+                <div className="h-16 w-16 rounded-2xl bg-gray-100 dark:bg-gray-800 flex items-center justify-center mx-auto mb-4">
+                  <span className="text-3xl">👤</span>
+                </div>
+                <h2 className="text-xl font-semibold text-gray-900 dark:text-gray-100 mb-2">
+                  No accounts yet
+                </h2>
+                <p className="text-gray-500 dark:text-gray-400 mb-6">
+                  Add your first Codex account to get started
+                </p>
+                <button
+                  onClick={() => setIsAddModalOpen(true)}
+                  className="px-6 py-3 text-sm font-medium rounded-lg bg-gray-900 hover:bg-gray-800 dark:bg-gray-100 dark:hover:bg-gray-200 text-white dark:text-gray-900 transition-colors"
+                >
+                  Add Account
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                {hasNoMatchingAccounts && (
+                  <div className="rounded-2xl border border-dashed border-gray-300 px-6 py-12 text-center dark:border-gray-700">
+                    <h2 className="text-base font-semibold text-gray-900 dark:text-gray-100">
+                      No matching accounts
+                    </h2>
+                    <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                      Try a different account name or email address.
+                    </p>
+                  </div>
+                )}
 
-            {isAccountSearchEnabled && isAccountSearchOpen && (
-              <div className="relative w-full">
-                <span className="pointer-events-none absolute inset-y-0 left-3 flex items-center text-gray-400 dark:text-gray-500">
-                  <svg
-                    className="h-4 w-4"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    aria-hidden="true"
-                  >
-                    <circle cx="11" cy="11" r="7" />
-                    <path d="m20 20-3.5-3.5" strokeLinecap="round" />
-                  </svg>
-                </span>
-                <input
-                  type="search"
-                  value={accountSearchQuery}
-                  onChange={(event) => setAccountSearchQuery(event.target.value)}
-                  placeholder="Search accounts by name or email"
-                  aria-label="Search accounts"
-                  autoFocus
-                  className="w-full rounded-xl border border-gray-300 bg-white py-2.5 pl-10 pr-10 text-sm text-gray-900 shadow-sm transition-colors placeholder:text-gray-400 focus:border-gray-400 focus:outline-none focus:ring-2 focus:ring-gray-200 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100 dark:placeholder:text-gray-500 dark:focus:border-gray-600 dark:focus:ring-gray-800"
-                />
-                {accountSearchQuery.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setAccountSearchQuery("")}
-                    aria-label="Clear account search"
-                    className="absolute inset-y-0 right-2 flex items-center px-2 text-gray-400 transition-colors hover:text-gray-700 dark:text-gray-500 dark:hover:text-gray-200"
-                  >
-                    <svg
-                      className="h-4 w-4"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2"
-                      aria-hidden="true"
-                    >
-                      <path d="m8 8 8 8M16 8l-8 8" strokeLinecap="round" />
-                    </svg>
-                  </button>
+                {isAccountSearchEnabled && isAccountSearchOpen && (
+                  <div className="relative w-full">
+                    <span className="pointer-events-none absolute inset-y-0 left-3 flex items-center text-gray-400 dark:text-gray-500">
+                      <svg
+                        className="h-4 w-4"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        aria-hidden="true"
+                      >
+                        <circle cx="11" cy="11" r="7" />
+                        <path d="m20 20-3.5-3.5" strokeLinecap="round" />
+                      </svg>
+                    </span>
+                    <input
+                      type="search"
+                      value={accountSearchQuery}
+                      onChange={(event) => setAccountSearchQuery(event.target.value)}
+                      placeholder="Search accounts by name or email"
+                      aria-label="Search accounts"
+                      autoFocus
+                      className="w-full rounded-xl border border-gray-300 bg-white py-2.5 pl-10 pr-10 text-sm text-gray-900 shadow-sm transition-colors placeholder:text-gray-400 focus:border-gray-400 focus:outline-none focus:ring-2 focus:ring-gray-200 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100 dark:placeholder:text-gray-500 dark:focus:border-gray-600 dark:focus:ring-gray-800"
+                    />
+                    {accountSearchQuery.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setAccountSearchQuery("")}
+                        aria-label="Clear account search"
+                        className="absolute inset-y-0 right-2 flex items-center px-2 text-gray-400 transition-colors hover:text-gray-700 dark:text-gray-500 dark:hover:text-gray-200"
+                      >
+                        <svg
+                          className="h-4 w-4"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2"
+                          aria-hidden="true"
+                        >
+                          <path d="m8 8 8 8M16 8l-8 8" strokeLinecap="round" />
+                        </svg>
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {/* Active Account */}
+                {activeAccount &&
+                  matchesAccountSearch(activeAccount, normalizedAccountSearchQuery) && (
+                    <section>
+                      <h2 className="text-sm font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider mb-4">
+                        Active Account
+                      </h2>
+                      <AccountCard
+                        account={activeAccount}
+                        statsRefreshVersion={statsRefreshVersions[activeAccount.id] ?? 0}
+                        onSwitch={(force) => void handleSwitch(activeAccount.id, force)}
+                        onWarmup={() =>
+                          handleWarmupAccount(activeAccount.id, activeAccount.name)
+                        }
+                        onDelete={() => handleDelete(activeAccount.id)}
+                        onRefresh={() =>
+                          refreshSingleUsage(activeAccount.id, { refreshMetadata: true })
+                        }
+                        onRelogin={() => setReloginAccountId(activeAccount.id)}
+                        onRename={(newName) => renameAccount(activeAccount.id, newName)}
+                        switching={switchingId === activeAccount.id}
+                        codexRunning={hasRunningProcesses ?? false}
+                        warmingUp={
+                          isWarmingAll ||
+                          warmingUpId === activeAccount.id ||
+                          autoWarmupRunningIds.has(activeAccount.id)
+                        }
+                        masked={maskedAccounts.has(activeAccount.id)}
+                        onToggleMask={() => toggleMask(activeAccount.id)}
+                        autoWarmupEnabled={
+                          autoWarmupAllEnabled || autoWarmupAccountIds.has(activeAccount.id)
+                        }
+                        autoWarmupManagedByAll={autoWarmupAllEnabled}
+                        autoWarmupLabel={getAutoWarmupLabel(
+                          activeAccount.usage,
+                          autoWarmupAllEnabled || autoWarmupAccountIds.has(activeAccount.id),
+                          autoWarmupRunningIds.has(activeAccount.id)
+                        )}
+                        onToggleAutoWarmup={() => toggleAutoWarmupAccount(activeAccount.id)}
+                      />
+                    </section>
+                  )}
+
+                {/* Other Accounts */}
+                {visibleOtherAccounts.length > 0 && (
+                  <section>
+                    <div className="flex items-center justify-between gap-3 mb-4">
+                      <h2 className="text-sm font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
+                        Other Accounts ({
+                          normalizedAccountSearchQuery
+                            ? `${visibleOtherAccounts.length} of ${otherAccounts.length}`
+                            : otherAccounts.length
+                        })
+                      </h2>
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs text-gray-500 dark:text-gray-400">Sort</span>
+                        <div className="relative" ref={sortMenuRef}>
+                          <button
+                            onClick={() => setIsSortMenuOpen((prev) => !prev)}
+                            className="flex items-center gap-2 pl-3 pr-2.5 py-2 rounded-xl border border-gray-300 dark:border-gray-700 bg-gradient-to-b from-white to-gray-50 dark:from-gray-900 dark:to-gray-800 text-xs sm:text-sm font-medium text-gray-700 dark:text-gray-200 shadow-sm hover:border-gray-400 dark:hover:border-gray-600 transition-all focus:outline-none focus:ring-2 focus:ring-gray-300 dark:focus:ring-gray-600"
+                          >
+                            <span>
+                              {otherAccountsSort === "availability" && "Availability & plan priority"}
+                              {otherAccountsSort === "deadline_asc" && "Reset: earliest to latest"}
+                              {otherAccountsSort === "deadline_desc" && "Reset: latest to earliest"}
+                              {otherAccountsSort === "remaining_desc" && "% remaining: high → low"}
+                              {otherAccountsSort === "remaining_asc" && "% remaining: low → high"}
+                              {otherAccountsSort === "subscription_asc" && "Expiry: earliest to latest"}
+                              {otherAccountsSort === "subscription_desc" && "Expiry: latest to earliest"}
+                            </span>
+                            <svg className={`h-4 w-4 shrink-0 transition-transform ${isSortMenuOpen ? "rotate-180" : ""}`} viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="2">
+                              <path d="M6 8l4 4 4-4" strokeLinecap="round" strokeLinejoin="round" />
+                            </svg>
+                          </button>
+                          {isSortMenuOpen && (
+                            <div className="absolute right-0 z-30 mt-1 w-56 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 shadow-lg py-1 text-sm">
+                              {(
+                                [
+                                  { value: "availability",       label: "Availability & plan priority" },
+                                  { value: "deadline_asc",       label: "Reset: earliest to latest" },
+                                  { value: "deadline_desc",      label: "Reset: latest to earliest" },
+                                  { value: "remaining_desc",     label: "% remaining: high → low" },
+                                  { value: "remaining_asc",      label: "% remaining: low → high" },
+                                  { value: "subscription_asc",   label: "Expiry: earliest to latest" },
+                                  { value: "subscription_desc",  label: "Expiry: latest to earliest" },
+                                ] as const
+                              ).map((opt) => (
+                                <button
+                                  key={opt.value}
+                                  onClick={() => {
+                                    setOtherAccountsSort(opt.value);
+                                    setIsSortMenuOpen(false);
+                                  }}
+                                  className={`flex w-full items-center justify-between px-3 py-2 text-left text-xs font-medium transition-colors hover:bg-gray-100 dark:hover:bg-gray-800 ${
+                                    otherAccountsSort === opt.value
+                                      ? "text-gray-900 dark:text-gray-100"
+                                      : "text-gray-600 dark:text-gray-400"
+                                  }`}
+                                >
+                                  {opt.label}
+                                  {otherAccountsSort === opt.value && (
+                                    <svg className="h-3.5 w-3.5 shrink-0 text-gray-900 dark:text-gray-100" viewBox="0 0 20 20" fill="currentColor">
+                                      <path fillRule="evenodd" d="M16.7 5.3a1 1 0 010 1.4l-7.5 7.5a1 1 0 01-1.4 0L3.3 9.7a1 1 0 011.4-1.4l3.3 3.3 6.8-6.8a1 1 0 011.4 0z" clipRule="evenodd" />
+                                    </svg>
+                                  )}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-1 gap-4">
+                      {visibleOtherAccounts.map((account) => (
+                        <AccountCard
+                          key={account.id}
+                          account={account}
+                          statsRefreshVersion={statsRefreshVersions[account.id] ?? 0}
+                          onSwitch={(force) => void handleSwitch(account.id, force)}
+                          onWarmup={() => handleWarmupAccount(account.id, account.name)}
+                          onDelete={() => handleDelete(account.id)}
+                          onRefresh={() =>
+                            refreshSingleUsage(account.id, { refreshMetadata: true })
+                          }
+                          onRelogin={() => setReloginAccountId(account.id)}
+                          onRename={(newName) => renameAccount(account.id, newName)}
+                          switching={switchingId === account.id}
+                          codexRunning={hasRunningProcesses ?? false}
+                          warmingUp={
+                            isWarmingAll ||
+                            warmingUpId === account.id ||
+                            autoWarmupRunningIds.has(account.id)
+                          }
+                          masked={maskedAccounts.has(account.id)}
+                          onToggleMask={() => toggleMask(account.id)}
+                          autoWarmupEnabled={
+                            autoWarmupAllEnabled || autoWarmupAccountIds.has(account.id)
+                          }
+                          autoWarmupManagedByAll={autoWarmupAllEnabled}
+                          autoWarmupLabel={getAutoWarmupLabel(
+                            account.usage,
+                            autoWarmupAllEnabled || autoWarmupAccountIds.has(account.id),
+                            autoWarmupRunningIds.has(account.id)
+                          )}
+                          onToggleAutoWarmup={() => toggleAutoWarmupAccount(account.id)}
+                        />
+                      ))}
+                    </div>
+                  </section>
                 )}
               </div>
             )}
-
-            {/* Active Account */}
-            {activeAccount &&
-              matchesAccountSearch(activeAccount, normalizedAccountSearchQuery) && (
-                <section>
-                  <h2 className="text-sm font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider mb-4">
-                    Active Account
-                  </h2>
-                  <AccountCard
-                    account={activeAccount}
-                    statsRefreshVersion={statsRefreshVersions[activeAccount.id] ?? 0}
-                    onSwitch={(force) => void handleSwitch(activeAccount.id, force)}
-                    onWarmup={() =>
-                      handleWarmupAccount(activeAccount.id, activeAccount.name)
-                    }
-                    onDelete={() => handleDelete(activeAccount.id)}
-                    onRefresh={() =>
-                      refreshSingleUsage(activeAccount.id, { refreshMetadata: true })
-                    }
-                    onRelogin={() => setReloginAccountId(activeAccount.id)}
-                    onRename={(newName) => renameAccount(activeAccount.id, newName)}
-                    switching={switchingId === activeAccount.id}
-                    codexRunning={hasRunningProcesses ?? false}
-                    warmingUp={
-                      isWarmingAll ||
-                      warmingUpId === activeAccount.id ||
-                      autoWarmupRunningIds.has(activeAccount.id)
-                    }
-                    masked={maskedAccounts.has(activeAccount.id)}
-                    onToggleMask={() => toggleMask(activeAccount.id)}
-                    autoWarmupEnabled={
-                      autoWarmupAllEnabled || autoWarmupAccountIds.has(activeAccount.id)
-                    }
-                    autoWarmupManagedByAll={autoWarmupAllEnabled}
-                    autoWarmupLabel={getAutoWarmupLabel(
-                      activeAccount.usage,
-                      autoWarmupAllEnabled || autoWarmupAccountIds.has(activeAccount.id),
-                      autoWarmupRunningIds.has(activeAccount.id)
-                    )}
-                    onToggleAutoWarmup={() => toggleAutoWarmupAccount(activeAccount.id)}
-                  />
-                </section>
-              )}
-
-            {/* Other Accounts */}
-            {visibleOtherAccounts.length > 0 && (
-              <section>
-                <div className="flex items-center justify-between gap-3 mb-4">
-                  <h2 className="text-sm font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
-                    Other Accounts ({
-                      normalizedAccountSearchQuery
-                        ? `${visibleOtherAccounts.length} of ${otherAccounts.length}`
-                        : otherAccounts.length
-                    })
-                  </h2>
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs text-gray-500 dark:text-gray-400">Sort</span>
-                    <div className="relative" ref={sortMenuRef}>
-                      <button
-                        onClick={() => setIsSortMenuOpen((prev) => !prev)}
-                        className="flex items-center gap-2 pl-3 pr-2.5 py-2 rounded-xl border border-gray-300 dark:border-gray-700 bg-gradient-to-b from-white to-gray-50 dark:from-gray-900 dark:to-gray-800 text-xs sm:text-sm font-medium text-gray-700 dark:text-gray-200 shadow-sm hover:border-gray-400 dark:hover:border-gray-600 transition-all focus:outline-none focus:ring-2 focus:ring-gray-300 dark:focus:ring-gray-600"
-                      >
-                        <span>
-                          {otherAccountsSort === "availability" && "Availability & plan priority"}
-                          {otherAccountsSort === "deadline_asc" && "Reset: earliest to latest"}
-                          {otherAccountsSort === "deadline_desc" && "Reset: latest to earliest"}
-                          {otherAccountsSort === "remaining_desc" && "% remaining: high → low"}
-                          {otherAccountsSort === "remaining_asc" && "% remaining: low → high"}
-                          {otherAccountsSort === "subscription_asc" && "Expiry: earliest to latest"}
-                          {otherAccountsSort === "subscription_desc" && "Expiry: latest to earliest"}
-                        </span>
-                        <svg className={`h-4 w-4 shrink-0 transition-transform ${isSortMenuOpen ? "rotate-180" : ""}`} viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="2">
-                          <path d="M6 8l4 4 4-4" strokeLinecap="round" strokeLinejoin="round" />
-                        </svg>
-                      </button>
-                      {isSortMenuOpen && (
-                        <div className="absolute right-0 z-30 mt-1 w-56 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 shadow-lg py-1 text-sm">
-                          {(
-                            [
-                              { value: "availability",       label: "Availability & plan priority" },
-                              { value: "deadline_asc",       label: "Reset: earliest to latest" },
-                              { value: "deadline_desc",      label: "Reset: latest to earliest" },
-                              { value: "remaining_desc",     label: "% remaining: high → low" },
-                              { value: "remaining_asc",      label: "% remaining: low → high" },
-                              { value: "subscription_asc",   label: "Expiry: earliest to latest" },
-                              { value: "subscription_desc",  label: "Expiry: latest to earliest" },
-                            ] as const
-                          ).map((opt) => (
-                            <button
-                              key={opt.value}
-                              onClick={() => {
-                                setOtherAccountsSort(opt.value);
-                                setIsSortMenuOpen(false);
-                              }}
-                              className={`flex w-full items-center justify-between px-3 py-2 text-left text-xs font-medium transition-colors hover:bg-gray-100 dark:hover:bg-gray-800 ${
-                                otherAccountsSort === opt.value
-                                  ? "text-gray-900 dark:text-gray-100"
-                                  : "text-gray-600 dark:text-gray-400"
-                              }`}
-                            >
-                              {opt.label}
-                              {otherAccountsSort === opt.value && (
-                                <svg className="h-3.5 w-3.5 shrink-0 text-gray-900 dark:text-gray-100" viewBox="0 0 20 20" fill="currentColor">
-                                  <path fillRule="evenodd" d="M16.7 5.3a1 1 0 010 1.4l-7.5 7.5a1 1 0 01-1.4 0L3.3 9.7a1 1 0 011.4-1.4l3.3 3.3 6.8-6.8a1 1 0 011.4 0z" clipRule="evenodd" />
-                                </svg>
-                              )}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                </div>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  {visibleOtherAccounts.map((account) => (
-                    <AccountCard
-                      key={account.id}
-                      account={account}
-                      statsRefreshVersion={statsRefreshVersions[account.id] ?? 0}
-                      onSwitch={(force) => void handleSwitch(account.id, force)}
-                      onWarmup={() => handleWarmupAccount(account.id, account.name)}
-                      onDelete={() => handleDelete(account.id)}
-                      onRefresh={() =>
-                        refreshSingleUsage(account.id, { refreshMetadata: true })
-                      }
-                      onRelogin={() => setReloginAccountId(account.id)}
-                      onRename={(newName) => renameAccount(account.id, newName)}
-                      switching={switchingId === account.id}
-                      codexRunning={hasRunningProcesses ?? false}
-                      warmingUp={
-                        isWarmingAll ||
-                        warmingUpId === account.id ||
-                        autoWarmupRunningIds.has(account.id)
-                      }
-                      masked={maskedAccounts.has(account.id)}
-                      onToggleMask={() => toggleMask(account.id)}
-                      autoWarmupEnabled={
-                        autoWarmupAllEnabled || autoWarmupAccountIds.has(account.id)
-                      }
-                      autoWarmupManagedByAll={autoWarmupAllEnabled}
-                      autoWarmupLabel={getAutoWarmupLabel(
-                        account.usage,
-                        autoWarmupAllEnabled || autoWarmupAccountIds.has(account.id),
-                        autoWarmupRunningIds.has(account.id)
-                      )}
-                      onToggleAutoWarmup={() => toggleAutoWarmupAccount(account.id)}
-                    />
-                  ))}
-                </div>
-              </section>
-            )}
-          </div>
-        )}
-        <AntigravityAccounts autoEnabled={agyAutoEnabled} onAutoStatus={setAgyAutoStatus} />
-        <ClaudeAccounts autoEnabled={claudeAutoEnabled} onAutoStatus={setClaudeAutoStatus} />
+          </section>
+          <AntigravityAccounts autoEnabled={agyAutoEnabled} onAutoStatus={setAgyAutoStatus} />
+          <ClaudeAccounts autoEnabled={claudeAutoEnabled} onAutoStatus={setClaudeAutoStatus} />
+        </div>
       </main>
 
       {/* Refresh Success Toast */}

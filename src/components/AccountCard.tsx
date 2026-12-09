@@ -409,7 +409,7 @@ export function AccountCard({
       </div>
 
       {/* Actions */}
-      <div className="flex items-center justify-center gap-2 mt-3">
+      <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
         <>
             <button
               onClick={() => {

@@ -6,10 +6,10 @@ import type {
   AgyUsageInfo,
   AntigravityAccountInfo,
   ClaudeState,
+  ClaudeUsage,
   UsageInfo,
 } from "./types";
 import { invokeBackend, isTauriRuntime } from "./lib/platform";
-import { ClaudeUsageView } from "./components/ClaudeAccounts";
 import {
   applyTheme,
   syncThemeFromStorage,
@@ -29,6 +29,33 @@ const SWITCH_ACCOUNT_BLOCKED_EVENT = "switch-account-blocked";
 // Mirrors the backend guard message in process.rs (ensure_codex_not_running).
 const CODEX_RUNNING_PREFIX = "Cannot switch accounts while";
 const HIDDEN_MODELS_STORAGE_KEY = "antigravity-hidden-model-ids";
+
+function claudeQuota(usage?: ClaudeUsage | null): string {
+  if (!usage) return "";
+  const now = Date.now() / 1000;
+  const windows = ([["5h", usage.five_hour], ["Week", usage.seven_day]] as const)
+    .flatMap(([period, window]) => window && window.resets_at > now ? [`${period}:${Math.round(100 - window.used_percent)}%`] : []);
+  return windows.join(" ") + (windows.length && now - usage.observed_at > 300 ? " (last reported)" : "");
+}
+
+function agyQuota(usage: AgyUsageInfo | null): string {
+  if (!usage) return "";
+  return ([["Gemini", usage.gemini], ["Claude/GPT", usage.claude_and_gpt]] as const).flatMap(([name, group]) => {
+    const windows = ([["5h", group?.five_hour], ["Week", group?.weekly]] as const)
+      .flatMap(([period, window]) => window ? [`${period}:${window.remaining_percent}%`] : []);
+    return windows.length ? [`${name} ${windows.join(" ")}`] : [];
+  }).join(" · ");
+}
+
+function ProviderRow({ name, quota, active, onSelect }: {
+  name: string; quota: string; active: boolean; onSelect?: () => void;
+}) {
+  return <button className="flex w-full items-center gap-1 py-1 text-left text-xs" disabled={!onSelect}
+    onClick={onSelect} title={[name, quota].filter(Boolean).join(" · ")}>
+    <span className="shrink-0">{active ? "✓" : ""}</span><span className="min-w-0 truncate">{name}</span>
+    <span className="ml-auto shrink-0 text-[10px]">{quota}</span>
+  </button>;
+}
 
 function visibleAntigravityModels(usage: AntigravityUsageInfo): AntigravityUsageInfo["models"] {
   try {
@@ -558,23 +585,23 @@ function TrayMenu() {
           })
         )}
 
-        {claudeState?.usage && (
-          <div className="mt-2 border-t border-gray-100 px-2 pt-2 dark:border-gray-800">
-            <div className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">Claude Code</div>
-            <ClaudeUsageView usage={claudeState.usage} />
-          </div>
-        )}
         {(agyUsage || agyAccounts.length > 0) && <section className="mt-2 border-t px-2 pt-2 text-xs dark:border-gray-800">
-          <strong>agy{agyUsage?.email && ` · ${agyUsage.email}`}</strong>
-          {([["Gemini", agyUsage?.gemini], ["Claude and GPT", agyUsage?.claude_and_gpt]] as const).map(([name, group]) =>
-            group && <p key={name}>{name} · 5h {group.five_hour?.remaining_percent ?? "—"}% · Week {group.weekly?.remaining_percent ?? "—"}%</p>)}
-          {agyAccounts.map(account => <button key={account.id} className="block py-1" disabled={!!agyUsage?.email && account.email === agyUsage.email}
-            onClick={() => void selectProvider("agy", account.id)}>{account.name}</button>)}
+          <strong>agy</strong>
+          {agyUsage && !agyAccounts.some(account => !!agyUsage.email && account.email?.toLowerCase() === agyUsage.email.toLowerCase()) &&
+            <ProviderRow name={agyUsage.email || "Current login"} quota={agyQuota(agyUsage)} active />}
+          {agyAccounts.map(account => {
+            const active = !!agyUsage?.email && account.email?.toLowerCase() === agyUsage.email.toLowerCase();
+            return <ProviderRow key={account.id} name={account.name} quota={active ? agyQuota(agyUsage) : ""} active={active}
+              onSelect={active ? undefined : () => void selectProvider("agy", account.id)} />;
+          })}
         </section>}
-        {!!claudeState?.accounts.length && <section className="mt-2 border-t px-2 pt-2 text-xs dark:border-gray-800">
-          <strong>Claude{claudeState.current_email && ` · ${claudeState.current_email}`}</strong>
-          {claudeState.accounts.map(account => <button key={account.id} className="block py-1" disabled={account.matches_login || account.needs_login}
-            onClick={() => void selectProvider("claude", account.id)}>{account.name}</button>)}
+        {claudeState && (claudeState.current_email || claudeState.accounts.length > 0) && <section className="mt-2 border-t px-2 pt-2 text-xs dark:border-gray-800">
+          <strong>Claude Code</strong>
+          {claudeState.current_email && !claudeState.accounts.some(account => account.matches_login) &&
+            <ProviderRow name={claudeState.current_email} quota={claudeQuota(claudeState.usage)} active />}
+          {claudeState.accounts.map(account => <ProviderRow key={account.id}
+            name={account.name + (account.needs_login ? " · sign in again" : "")} quota={claudeQuota(account.usage)}
+            active={account.matches_login} onSelect={account.matches_login || account.needs_login ? undefined : () => void selectProvider("claude", account.id)} />)}
         </section>}
         {antigravityUsage && (
           <div className="mt-2 border-t border-gray-100 px-2 pt-2 dark:border-gray-800">

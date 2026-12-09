@@ -38,6 +38,7 @@ pub async fn get_agy_usage() -> Result<crate::auth::antigravity_cli::AgyUsageInf
 pub async fn auto_switch_agy_account(
     app: tauri::AppHandle,
 ) -> Result<crate::auth::ProviderSwitchOutcome, String> {
+    let _sequence = super::account::SWITCH_SEQUENCE_LOCK.lock().await;
     let outcome = tokio::task::spawn_blocking(crate::auth::auto_switch_agy)
         .await
         .map_err(|e| e.to_string())?
@@ -80,6 +81,7 @@ pub async fn switch_antigravity_account(
     account_id: String,
     force: Option<bool>,
 ) -> Result<(), String> {
+    let _sequence = super::account::SWITCH_SEQUENCE_LOCK.lock().await;
     let _switched_agy =
         tokio::task::spawn_blocking(move || switch_snapshot(&account_id, force.unwrap_or(false)))
             .await

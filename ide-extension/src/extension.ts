@@ -7,9 +7,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as vscode from "vscode";
 
-import { classifyCommand, isLastResumeCommand, resumeInvocation, RESUME_TOOLS, sessionIdFromCommand, yoloFromCommand, launchFromCommand, launchFromArgs, hasShellSafeArguments, type ResumeLaunch, type ResumeTool } from "./session";
+import { classifyCommand, isLastResumeCommand, resumeInvocation, RESUME_TOOLS, sessionIdFromCommand, yoloFromCommand, launchFromCommand, launchFromArgs, providerLaunch, hasShellSafeArguments, type ResumeLaunch, type ResumeTool } from "./session";
 import { CodexReader } from "./codexRpc";
-import { claudeSessionForTerminal, discoverSessions, discoverUnixCodexProcesses, ownerForTerminal } from "./sessionDiscovery";
+import { linuxProviderForTerminal, claudeSessionForTerminal, discoverSessions, discoverUnixCodexProcesses, ownerForTerminal } from "./sessionDiscovery";
 import { identifyAutomaticSession } from "./automaticSession";
 import { redrawTerminal } from "./terminalRedraw";
 import { readTerminalBuffer, startTerminalObservation, observeTerminalOutput, resizeTerminalBuffer, resetTerminalBuffer } from "./terminalBuffer";
@@ -42,6 +42,7 @@ interface ActiveExecution {
   updatePrompt?: CodexUpdatePrompt;
   updatePromptLogged?: boolean;
   codexProcessId?: number;
+  providerProcessId?: number;
 }
 
 let bridgeRoot = "";
@@ -470,10 +471,47 @@ async function acceptVerifiedCodexUpdate(terminal: vscode.Terminal, active: Acti
   } finally { updateChecks.delete(terminal); }
 }
 
+async function refreshProviderTerminals(): Promise<void> {
+  if (process.platform !== "linux") return;
+  const config = process.env.CLAUDE_CONFIG_DIR ?? path.join(os.homedir(), ".claude");
+  await Promise.all(vscode.window.terminals.map(async terminal => {
+    const active = activeExecutions.get(terminal);
+    if (active?.tool === "codex" && active.execution) return;
+    const terminalPid = await terminal.processId;
+    if (!terminalPid) return;
+    const job = await linuxProviderForTerminal(terminalPid, config);
+    if (stopped || !enabled() || !vscode.window.terminals.includes(terminal) || activeExecutions.get(terminal) !== active) return;
+    if (!job) {
+      if (active?.providerProcessId) {
+        active.sessionId = undefined;
+        if (active.discovered && !active.execution) {
+          try { process.kill(active.providerProcessId, 0); }
+          catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "ESRCH") activeExecutions.delete(terminal);
+          }
+        }
+      }
+      return;
+    }
+    if (active?.execution && active.tool !== job.tool) return;
+    const entry: ActiveExecution = active?.tool === job.tool ? active
+      : { tool: job.tool, cwd: job.cwd, terminalProcessId: terminalPid, discovered: true };
+    if (!entry.execution) {
+      entry.cwd = job.cwd;
+      try { entry.launch = providerLaunch(job.argv, job.tool); entry.launchError = undefined; }
+      catch { entry.launchError = "Launch options unsupported for automatic resume."; }
+    }
+    entry.providerProcessId = job.pid;
+    entry.sessionId = job.sessionId;
+    activeExecutions.set(terminal, entry);
+  }));
+}
+
 function refreshDiscovery(diagnostic = false): Promise<void> {
   if (discovering) return discovering;
   if (stopped || !enabled()) return Promise.resolve();
   discovering = (async () => {
+    await refreshProviderTerminals();
     if (process.platform !== "win32") {
       const processes = await discoverUnixCodexProcesses(diagnostic
         ? (pid, outcome) => output.appendLine(`Capture discovery: native PID ${pid} ${outcome}.`)
@@ -655,7 +693,7 @@ function refreshDiscovery(diagnostic = false): Promise<void> {
     output.appendLine(`Codex session discovery failed: ${String(error)}`);
     // An unavailable native query must never turn into a guessed identity.
     for (const [terminal, active] of activeExecutions) {
-      if (active.discovered) { active.sessionId = undefined; clearPendingGoal(terminal); }
+      if (active.tool === "codex" && active.discovered) { active.sessionId = undefined; clearPendingGoal(terminal); }
     }
   }).finally(() => { discovering = undefined; });
   return discovering;
@@ -709,6 +747,7 @@ async function captureRequest(request: BridgeRequest): Promise<void> {
   // A switch can arrive before periodic discovery completes. Run a fresh,
   // diagnostic pass after any in-flight pass so a zero-capture response says
   // which proof was missing rather than only saying the session ID was absent.
+  if (request.tool !== "codex") await refreshProviderTerminals();
   if (request.tool === "codex") {
     await refreshDiscovery();
     await refreshDiscovery(true);
@@ -801,7 +840,7 @@ async function originalClientIsStale(response: BridgeResponse): Promise<boolean>
 async function waitUntilIdle(terminal: vscode.Terminal): Promise<void> {
   if (activeExecutions.get(terminal)?.discovered && !activeExecutions.get(terminal)?.execution) {
     await refreshDiscovery();
-    if (activeExecutions.has(terminal)) throw new Error("Recovered Codex terminal is still running; refusing to send a shell command.");
+    if (activeExecutions.has(terminal)) throw new Error("Recovered terminal is still running; refusing to send a shell command.");
   }
   const deadline = Date.now() + 5_000;
   while (terminalExecutions.has(terminal) && Date.now() < deadline) {

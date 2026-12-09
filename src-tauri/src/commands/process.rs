@@ -230,7 +230,7 @@ fn kill_codex_processes_scoped(terminals: Option<&[u32]>) -> Result<KillCodexPro
     })
 }
 
-fn captured_terminals_cover(pids: &[u32], terminals: &[u32]) -> Result<bool, String> {
+pub(super) fn captured_terminals_cover(pids: &[u32], terminals: &[u32]) -> Result<bool, String> {
     #[cfg(windows)]
     {
         let output = windows_powershell_command().creation_flags(CREATE_NO_WINDOW)
@@ -349,7 +349,7 @@ fn read_unix_process_snapshot() -> Option<UnixProcessSnapshot> {
 /// mode; SIGKILL skips its cleanup and can leave those modes enabled in the
 /// integrated terminal, which causes raw sequences such as `35;53;7M` to be
 /// echoed after the account switch.
-fn terminate_process(pid: u32) -> bool {
+pub(super) fn terminate_process(pid: u32) -> bool {
     #[cfg(unix)]
     {
         let graceful = Command::new("/bin/kill")
@@ -453,7 +453,7 @@ fn current_unix_uid() -> Option<u32> {
         })
 }
 
-fn process_exists(pid: u32) -> bool {
+pub(super) fn process_exists(pid: u32) -> bool {
     #[cfg(unix)]
     {
         return Command::new("ps")

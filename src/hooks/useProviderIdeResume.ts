@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { completeIdeResume, prepareIdeResume, type IdeResumePreparation } from "../lib/platform";
+import { isTauriRuntime, invokeBackend, completeIdeResume, prepareIdeResume, type IdeResumePreparation } from "../lib/platform";
 
 export interface ProviderSwitchOutcome {
   state: "waiting" | "switched";
@@ -15,6 +15,15 @@ export function useProviderIdeResume(tool: "claude" | "agy") {
   const expiry = useRef<number | undefined>(undefined);
   const [pendingManual, setPendingManual] = useState(false);
 
+  const [confirmTarget, setConfirmTarget] = useState<string | null>(null);
+  const approved = useRef<string | null>(null);
+  const confirm = (action: (id: string) => void) => {
+    if (!confirmTarget) return;
+    approved.current = confirmTarget;
+    setConfirmTarget(null);
+    action(confirmTarget);
+  };
+
   const finish = async (resume: boolean) => {
     const pending = capture.current;
     capture.current = null;
@@ -27,6 +36,10 @@ export function useProviderIdeResume(tool: "claude" | "agy") {
   const run = async (key: string, operation: () => Promise<ProviderSwitchOutcome>): Promise<string> => {
     if (capture.current && (capture.current.key !== key || capture.current.expires <= Date.now())) {
       await finish(false);
+    }
+    if (key === approved.current) {
+      approved.current = null;
+      return invokeBackend<string>("switch_running_provider_account", { provider: tool, accountId: key });
     }
     try {
       const outcome = await operation();
@@ -43,6 +56,10 @@ export function useProviderIdeResume(tool: "claude" | "agy") {
       if (!blocked) {
         await finish(false);
         throw error;
+      }
+      if (key !== "auto" && isTauriRuntime()) {
+        setConfirmTarget(key);
+        throw new ProviderResumePending("");
       }
       if (!capture.current) {
         const resume = await prepareIdeResume(tool);
@@ -61,5 +78,5 @@ export function useProviderIdeResume(tool: "claude" | "agy") {
     }
   };
 
-  return { run, pendingManual, cancel: () => finish(false) };
+  return { run, confirmTarget, confirm, dismiss: () => setConfirmTarget(null), pendingManual: pendingManual || !!confirmTarget, cancel: () => finish(false) };
 }

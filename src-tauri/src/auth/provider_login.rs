@@ -31,6 +31,16 @@ struct LoginReceipt {
 }
 
 pub fn open(provider: ProviderLogin) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if matches!(provider, ProviderLogin::Agy) {
+        if super::antigravity_cli::has_credential()? {
+            super::antigravity::save_current_agy_before_add()?;
+            return add_isolated_agy();
+        }
+        if super::antigravity_cli::ensure_stopped().is_err() {
+            return add_isolated_agy();
+        }
+    }
     let previous_agy = if matches!(provider, ProviderLogin::Agy) {
         super::antigravity_cli::ensure_stopped()?;
         super::antigravity_cli::has_credential()?
@@ -39,7 +49,7 @@ pub fn open(provider: ProviderLogin) -> Result<()> {
     } else {
         None
     };
-    let result = open_terminal(provider);
+    let result = open_terminal(provider.cli());
     if let (Err(error), Some(previous)) = (&result, previous_agy) {
         if let Err(recovery) = super::antigravity_cli::restore_missing_credential(&previous) {
             return Err(anyhow::anyhow!(
@@ -50,11 +60,11 @@ pub fn open(provider: ProviderLogin) -> Result<()> {
     result
 }
 
-fn open_terminal(provider: ProviderLogin) -> Result<()> {
+fn open_terminal(provider: &str) -> Result<()> {
     let exchange = tempfile::tempdir()?;
     let receipt_path = exchange.path().join("receipt.json");
     let executable = std::env::current_exe()?;
-    launch_helper(&executable, provider.cli(), &receipt_path)?;
+    launch_helper(&executable, provider, &receipt_path)?;
     let receipt: LoginReceipt = serde_json::from_slice(
         &std::fs::read(&receipt_path)
             .context("The sign-in window closed before the login was captured")?,
@@ -136,12 +146,15 @@ fn launch_helper(executable: &Path, provider: &str, receipt: &Path) -> Result<()
 }
 
 #[cfg(target_os = "linux")]
+const LINUX_TERMINALS: &[(&str, &[&str])] = &[
+    ("gnome-terminal", &["--wait", "--"]),
+    ("konsole", &["--nofork", "-e"]),
+    ("xterm", &["-e"]),
+];
+
+#[cfg(target_os = "linux")]
 fn launch_helper(executable: &Path, provider: &str, receipt: &Path) -> Result<()> {
-    for (terminal, flags) in [
-        ("gnome-terminal", &["--wait", "--"][..]),
-        ("konsole", &["--nofork", "-e"][..]),
-        ("xterm", &["-e"][..]),
-    ] {
+    for &(terminal, flags) in LINUX_TERMINALS {
         match Command::new(terminal)
             .args(flags)
             .arg(executable)
@@ -166,12 +179,13 @@ pub fn run_in_terminal(provider: &OsStr, receipt: &Path) -> Result<()> {
             windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
         );
     }
-    let provider = match provider.to_str() {
-        Some("claude") => ProviderLogin::Claude,
-        Some("agy") => ProviderLogin::Agy,
+    let result = match provider.to_str() {
+        Some("claude") => sign_in_and_capture(ProviderLogin::Claude),
+        Some("agy") => sign_in_and_capture(ProviderLogin::Agy),
+        #[cfg(target_os = "linux")]
+        Some("agy-isolated") => add_isolated_agy(),
         _ => bail!("Unsupported provider"),
     };
-    let result = sign_in_and_capture(provider);
     let receipt_body = LoginReceipt {
         error: result.as_ref().err().map(|error| format!("{error:#}")),
     };
@@ -194,19 +208,6 @@ fn show_instruction(text: &str) -> Result<()> {
 }
 
 fn sign_in_and_capture(provider: ProviderLogin) -> Result<()> {
-    let previous = match provider {
-        ProviderLogin::Claude => super::claude::prepare_interactive_login()?,
-        ProviderLogin::Agy => {
-            super::antigravity_cli::ensure_stopped()?;
-            if super::antigravity_cli::has_credential()? {
-                show_instruction("In agy, enter /logout, sign in to the other Google account, then exit agy to save it.")?;
-                Some(super::capture_agy_account(String::new())?.id)
-            } else {
-                show_instruction("Sign in with Google and exit agy to save the account.")?;
-                None
-            }
-        }
-    };
     let home = dirs::home_dir().context("Could not find your home directory")?;
     let mut command = Command::new(super::antigravity_cli::provider_executable(provider.cli())?);
     command
@@ -220,6 +221,23 @@ fn sign_in_and_capture(provider: ProviderLogin) -> Result<()> {
             .stdout(OpenOptions::new().write(true).open("CONOUT$")?)
             .stderr(OpenOptions::new().write(true).open("CONOUT$")?);
     }
+    if matches!(provider, ProviderLogin::Claude) && super::claude::running_count()? > 0 {
+        show_instruction("Sign in to the additional Claude account. Your running sessions will keep their current login.")?;
+        return super::claude::add_isolated_login(&mut command);
+    }
+    let previous = match provider {
+        ProviderLogin::Claude => super::claude::prepare_interactive_login()?,
+        ProviderLogin::Agy => {
+            super::antigravity_cli::ensure_stopped()?;
+            if super::antigravity_cli::has_credential()? {
+                show_instruction("In agy, enter /logout, sign in to the other Google account, then exit agy to save it.")?;
+                Some(super::capture_agy_account(String::new())?.id)
+            } else {
+                show_instruction("Sign in with Google and exit agy to save the account.")?;
+                None
+            }
+        }
+    };
     if matches!(provider, ProviderLogin::Claude) {
         command.args(["auth", "login", "--claudeai"]);
     }
@@ -247,4 +265,113 @@ fn sign_in_and_capture(provider: ProviderLogin) -> Result<()> {
         "You signed in to the same account. Choose a different account to add another login."
     );
     Ok(())
+}
+
+/// The browser and terminal emulator need the desktop bus. The agy process
+/// inside the terminal needs the private bus, whose lifetime the GUI owns.
+#[cfg(target_os = "linux")]
+fn install_desktop_launchers(bin: &Path) -> Result<()> {
+    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+
+    let opener = super::antigravity_cli::provider_executable("xdg-open")?;
+    std::fs::create_dir(bin)?;
+    let mut script = b"#!/bin/sh\nset -e\n".to_vec();
+    fn literal(script: &mut Vec<u8>, value: &OsStr) {
+        script.push(b'\'');
+        for byte in value.as_bytes() {
+            if *byte == b'\'' { script.extend_from_slice(b"'\\''"); }
+            else { script.push(*byte); }
+        }
+        script.push(b'\'');
+    }
+    for name in ["HOME", "PATH", "BROWSER", "DBUS_SESSION_BUS_ADDRESS", "DBUS_SESSION_BUS_PID",
+        "DBUS_SESSION_BUS_WINDOWID", "GNOME_KEYRING_CONTROL", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"] {
+        if let Some(value) = std::env::var_os(name) {
+            script.extend_from_slice(format!("export {name}=").as_bytes());
+            literal(&mut script, &value);
+        } else {
+            script.extend_from_slice(format!("unset {name}").as_bytes());
+        }
+        script.push(b'\n');
+    }
+    let (terminal, flags) = LINUX_TERMINALS.iter().find_map(|(name, flags)| {
+        super::antigravity_cli::provider_executable(name).ok().map(|exe| (exe, flags))
+    }).context("Install a supported terminal to open agy sign-in")?;
+    // Save the private environment in the command arguments before restoring
+    // the desktop environment for the terminal emulator (which may use D-Bus).
+    let mut terminal_script = br#"#!/bin/sh
+set -e
+set -- /usr/bin/env "HOME=$HOME" "PATH=$PATH" "BROWSER=$BROWSER" "DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS" "GNOME_KEYRING_CONTROL=$GNOME_KEYRING_CONTROL" "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" "XDG_CONFIG_HOME=$XDG_CONFIG_HOME" "XDG_CACHE_HOME=$XDG_CACHE_HOME" "XDG_DATA_HOME=$XDG_DATA_HOME" "XDG_STATE_HOME=$XDG_STATE_HOME" "$@"
+"#.to_vec();
+    terminal_script.extend_from_slice(&script);
+    terminal_script.extend_from_slice(b"exec ");
+    literal(&mut terminal_script, terminal.as_os_str());
+    for flag in *flags {
+        terminal_script.push(b' ');
+        literal(&mut terminal_script, OsStr::new(flag));
+    }
+    terminal_script.extend_from_slice(b" \"$@\"\n");
+    let launcher = bin.join("login-terminal");
+    std::fs::write(&launcher, terminal_script)?;
+    std::fs::set_permissions(launcher, std::fs::Permissions::from_mode(0o700))?;
+
+    script.extend_from_slice(b"exec ");
+    literal(&mut script, opener.as_os_str());
+    script.extend_from_slice(b" \"$@\"\n");
+    let wrapper = bin.join("xdg-open");
+    std::fs::write(&wrapper, script)?;
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700))?;
+
+    if let Ok(gio) = super::antigravity_cli::provider_executable("gio") {
+        let mut script = b"#!/bin/sh\nif [ \"$1\" = open ]; then shift; exec ".to_vec();
+        literal(&mut script, wrapper.as_os_str());
+        script.extend_from_slice(b" \"$@\"; fi\nexec ");
+        literal(&mut script, gio.as_os_str());
+        script.extend_from_slice(b" \"$@\"\n");
+        let file = bin.join("gio");
+        std::fs::write(&file, script)?;
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// agy uses a fixed Secret Service entry. A private bus and keyring let another
+/// terminal authenticate without replacing the desktop's current credential.
+#[cfg(target_os = "linux")]
+fn add_isolated_agy() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let home = folder.path();
+    let result = home.join("login.json");
+    let agy = super::antigravity_cli::provider_executable("agy")?;
+    let bin = home.join("desktop-open");
+    install_desktop_launchers(&bin)?;
+    let cli_path = super::antigravity_cli::agy_path()?;
+    let path = std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(&cli_path)))?;
+    show_instruction("Sign in to the additional Google account and exit agy to save it. If the browser does not open, open the sign-in link in your browser.")?;
+    let status = Command::new("dbus-run-session")
+        .args(["--", "/bin/sh", "-ec", r#"
+            head -c 32 /dev/urandom | base64 | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+            "$4" "$1" || :
+            exec "$2" --agy-save-isolated-login "$3"
+        "#, "agy-login"])
+        .arg(agy).arg(std::env::current_exe()?).arg(&result).arg(bin.join("login-terminal"))
+        .env("HOME", home).env("XDG_RUNTIME_DIR", home)
+        .env("XDG_CONFIG_HOME", home.join("config")).env("XDG_CACHE_HOME", home.join("cache"))
+        .env("XDG_DATA_HOME", home.join("data")).env("XDG_STATE_HOME", home.join("state"))
+        .env("GNOME_KEYRING_CONTROL", home.join("keyring")).env("BROWSER", bin.join("xdg-open"))
+        .env("PATH", path).current_dir(home).status()
+        .context("Could not start an isolated agy login using dbus-run-session")?;
+    ensure!(status.success(), "Could not capture a verified agy login. Complete Google sign-in and wait for agy to show your account before closing its window.");
+    let (email, credential): (String, Vec<u8>) = serde_json::from_slice(&std::fs::read(result)?)?;
+    super::antigravity::save_additional_agy_account(email, &credential)
+}
+
+#[cfg(target_os = "linux")]
+pub fn export_isolated_agy_login(file: &Path) -> Result<()> {
+    let login = super::antigravity::read_agy_login()?;
+    super::atomic::write_private(file, &serde_json::to_vec(&login)?)
 }

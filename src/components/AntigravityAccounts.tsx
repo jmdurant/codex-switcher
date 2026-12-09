@@ -1,3 +1,4 @@
+import { ProviderSwitchDialog } from "./ProviderSwitchDialog";
 import { useCallback, useEffect, useState } from "react";
 import type { AgyQuotaGroup, AgyUsageInfo, AntigravityAccountInfo, AntigravityUsageInfo } from "../types";
 import { useProviderAutoSwitch } from "../hooks/useProviderAutoSwitch";
@@ -241,7 +242,7 @@ export function AntigravityAccounts({ autoEnabled, onAutoStatus }: {
     try {
       setCapturing(true);
       setError(null);
-      setNotice(signIn ? "Sign in to your other Google account in the terminal, then exit agy to save it. If agy opens an existing session, enter /logout first." : null);
+      setNotice(signIn ? "Sign in to your other Google account in the terminal, then exit agy to save it. Follow the instructions in that terminal." : null);
       if (agyResume.pendingManual) await agyResume.cancel();
       if (signIn) {
         await invokeBackend("add_provider_account", { provider: "agy" });
@@ -373,10 +374,10 @@ export function AntigravityAccounts({ autoEnabled, onAutoStatus }: {
   ];
 
   return (
-    <section id="antigravity-accounts" className="mt-10 border-t border-gray-200 pt-8 dark:border-gray-800">
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
+    <section id="antigravity-accounts" className="mt-10 min-w-0 border-t border-gray-200 pt-8 xl:mt-0 xl:border-t-0 xl:pt-0 dark:border-gray-800">
+      <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between xl:flex-col xl:items-stretch">
         <div>
-          <h2 className="text-sm font-medium uppercase tracking-wider text-gray-500 dark:text-gray-400">
+          <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">
             Antigravity / Gemini
           </h2>
           <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
@@ -388,7 +389,7 @@ export function AntigravityAccounts({ autoEnabled, onAutoStatus }: {
             value={name}
             onChange={(event) => setName(event.target.value)}
             placeholder="Account name (optional)"
-            className="min-w-0 flex-1 rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 outline-none focus:border-gray-500 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100 sm:w-52"
+            className="min-w-0 flex-1 xl:basis-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 outline-none focus:border-gray-500 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100 sm:w-52"
           />
           <button
             onClick={() => void capture(true)}
@@ -600,6 +601,9 @@ export function AntigravityAccounts({ autoEnabled, onAutoStatus }: {
         </div>
       ))}
 
+      {agyResume.confirmTarget && <ProviderSwitchDialog provider="agy"
+        account={agyAccounts?.find(a => a.id === agyResume.confirmTarget)?.name}
+        cancel={agyResume.dismiss} confirm={() => agyResume.confirm(id => void switchAccount(id))} />}
       {forceCloseCandidate && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40">
           <div className="mx-4 w-full max-w-md rounded-2xl border border-gray-200 bg-white shadow-xl dark:border-gray-700 dark:bg-gray-900">

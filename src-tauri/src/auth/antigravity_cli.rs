@@ -232,22 +232,45 @@ pub(super) fn ensure_stopped() -> Result<()> {
     Ok(())
 }
 
+/// Includes editors that share the credential. Only CLI processes can be
+/// closed through a captured terminal.
+pub(crate) fn switch_blockers() -> Result<Vec<(u32, bool)>> {
+    #[cfg(target_os = "macos")]
+    return super::antigravity_macos::switch_blockers();
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let output = crate::commands::process::windows_powershell_command()
+            .creation_flags(crate::commands::process::CREATE_NO_WINDOW)
+            .args(["-NoProfile", "-NonInteractive", "-Command",
+                "$ErrorActionPreference='Stop'; Get-Process -Name 'agy','Antigravity','Antigravity IDE' -ErrorAction SilentlyContinue | ForEach-Object { '{0} {1}' -f $_.Id,$_.ProcessName }; exit 0"]).output()?;
+        ensure!(output.status.success(), "Could not inspect Antigravity processes");
+        parse_switch_blockers(&String::from_utf8_lossy(&output.stdout))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let output = std::process::Command::new("ps").args(["x", "-o", "pid=,comm="]).output()?;
+        ensure!(output.status.success(), "Could not inspect Antigravity processes");
+        parse_switch_blockers(&String::from_utf8_lossy(&output.stdout))
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn parse_switch_blockers(output: &str) -> Result<Vec<(u32, bool)>> {
+    let mut pids = Vec::new();
+    for line in output.lines().filter(|line| !line.trim().is_empty()) {
+        let (pid, name) = line.trim().split_once(char::is_whitespace).context("Invalid process list")?;
+        let name = name.trim().to_ascii_lowercase();
+        if matches!(name.as_str(), "agy" | "antigravity" | "antigravity-ide" | "antigravity ide") {
+            pids.push((pid.parse()?, name == "agy"));
+        }
+    }
+    Ok(pids)
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn ensure_stopped() -> Result<()> {
-    let output = std::process::Command::new("ps")
-        .args(["x", "-o", "comm="])
-        .output()
-        .context("Could not check for running Antigravity processes")?;
-    ensure!(
-        output.status.success(),
-        "Could not check for running Antigravity processes"
-    );
-    ensure!(
-        !String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .any(|name| { matches!(name.trim(), "agy" | "antigravity" | "antigravity-ide") }),
-        "Quit agy and Antigravity before switching the agy login"
-    );
+    ensure!(switch_blockers()?.is_empty(), "Quit agy and Antigravity before switching the agy login");
     Ok(())
 }
 

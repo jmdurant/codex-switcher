@@ -151,6 +151,7 @@ struct Store {
 
 #[derive(Serialize)]
 pub struct ClaudeAccountInfo {
+    pub usage: Option<super::claude_usage::ClaudeUsage>,
     pub id: String,
     pub name: String,
     pub email: Option<String>,
@@ -447,6 +448,7 @@ pub fn state() -> Result<ClaudeState> {
         .accounts
         .iter()
         .map(|account| ClaudeAccountInfo {
+            usage: super::claude_usage::read_usage(&paths, account.login.identity().as_deref()).ok().flatten(),
             id: account.id.clone(),
             name: account.name.clone(),
             email: account
@@ -513,6 +515,15 @@ pub fn capture(name: String) -> Result<()> {
     }
     let (_, live) = read_login(&paths)?;
     live.validate()?;
+    store.selected = Some(upsert_login(&mut store, live, &name));
+    save_store(&paths, &store)?;
+    if pending.try_exists()? {
+        fs::remove_file(pending)?;
+    }
+    Ok(())
+}
+
+fn upsert_login(store: &mut Store, live: Login, name: &str) -> String {
     let identity = live.identity();
     let name = name.trim();
     if let Some(account) = store
@@ -524,7 +535,7 @@ pub fn capture(name: String) -> Result<()> {
         if !name.is_empty() {
             account.name = name.into();
         }
-        store.selected = Some(account.id.clone());
+        account.id.clone()
     } else {
         let name = if name.is_empty() {
             live.account
@@ -543,13 +554,54 @@ pub fn capture(name: String) -> Result<()> {
             created_at: Utc::now().to_rfc3339(),
             last_used_at: None,
         });
-        store.selected = Some(id);
+        id
     }
-    save_store(&paths, &store)?;
-    if pending.try_exists()? {
-        fs::remove_file(pending)?;
+}
+
+pub(super) fn add_isolated_login(command: &mut Command) -> Result<()> {
+    let paths = ClaudePaths::current()?;
+    if let Some(warning) = override_warning(&paths)? {
+        anyhow::bail!(warning);
     }
-    Ok(())
+    let scratch = tempfile::tempdir()?;
+    let directory = scratch.path().canonicalize()?;
+    let isolated = ClaudePaths::resolve(&directory,
+        Some(directory.to_str().context("Claude login directory must be Unicode")?), &directory)?;
+    let result = (|| -> Result<()> {
+        let status = command.env("CLAUDE_CONFIG_DIR", &directory)
+            .env("CLAUDE_SECURESTORAGE_CONFIG_DIR", &directory)
+            .args(["auth", "login", "--claudeai"]).status()
+            .context("Could not start Claude sign-in")?;
+        anyhow::ensure!(status.success(), "Claude sign-in did not complete");
+        let (_, login) = read_login(&isolated)?;
+        save_additional_login(&paths, login)
+    })();
+    #[cfg(target_os = "macos")]
+    {
+        match security_framework::passwords::delete_generic_password(&isolated.keychain_service, &keychain_user()?) {
+            Ok(()) => {},
+            Err(error) if error.code() == -25300 => {},
+            Err(error) => return Err(anyhow::anyhow!("Could not clean up the temporary Claude Keychain entry: {error}")),
+        }
+    }
+    result
+}
+
+fn save_additional_login(paths: &ClaudePaths, login: Login) -> Result<()> {
+    login.validate()?;
+    let _guard = paths.lock()?;
+    let (_, current) = read_login(paths)?;
+    anyhow::ensure!(current.identity() != login.identity(),
+        "You signed in to the current Claude account. Choose a different account to add another login.");
+    let mut store = load_store(paths)?;
+    anyhow::ensure!(!paths.data.join("pending-switch.json").try_exists()?,
+        "Finish the interrupted Claude switch before saving another account.");
+    if current.validate().is_ok() {
+        anyhow::ensure!(read_login(paths)?.1 == current, "Claude login changed during sign-in. Retry adding the account.");
+        store.selected = Some(upsert_login(&mut store, current, ""));
+    }
+    upsert_login(&mut store, login, "");
+    save_store(paths, &store)
 }
 
 pub(super) fn prepare_interactive_login() -> Result<Option<String>> {
@@ -570,6 +622,21 @@ pub(super) fn capture_interactive_login() -> Result<String> {
     capture(String::new())?;
     let store = load_store(&ClaudePaths::current()?)?;
     store.selected.context("The new Claude login was not selected")
+}
+
+pub(crate) fn validate_switch_target(id: &str) -> Result<()> {
+    let paths = ClaudePaths::current()?;
+    let _guard = paths.lock()?;
+    if let Some(warning) = override_warning(&paths)? { anyhow::bail!(warning); }
+    let store = load_store(&paths)?;
+    let (_, before) = read_login(&paths)?;
+    let target = store.accounts.iter().find(|a| a.id == id).context("Saved Claude account not found")?;
+    target.login.validate()?;
+    anyhow::ensure!(!needs_login(&target.login, Utc::now().timestamp_millis()), "Sign in to the target Claude account again");
+    anyhow::ensure!(before.identity().is_some() && store.accounts.iter().any(|a| a.login.identity() == before.identity()),
+        "Capture the current Claude login before switching");
+    anyhow::ensure!(target.login.identity() != before.identity(), "This Claude account is already active");
+    Ok(())
 }
 
 pub fn switch(account_id: &str) -> Result<()> {
@@ -839,12 +906,14 @@ fn ps_entries(output: &str) -> std::collections::HashMap<u32, String> {
         .collect()
 }
 
-fn ensure_stopped() -> Result<()> {
+pub(super) fn running_count() -> Result<usize> { Ok(running_pids()?.len()) }
+
+pub(crate) fn running_pids() -> Result<Vec<u32>> {
     #[cfg(windows)]
-    let count = {
+    let pids = {
         let output = run_command(crate::commands::process::windows_powershell_command().args([
             "-NoProfile", "-NonInteractive", "-Command",
-            "$ErrorActionPreference='Stop'; ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process -Filter \"Name='claude.exe' OR Name='node.exe' OR Name='bun.exe'\" | ForEach-Object { @{name=$_.Name; command=$_.CommandLine} })"
+            "$ErrorActionPreference='Stop'; ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process -Filter \"Name='claude.exe' OR Name='node.exe' OR Name='bun.exe'\" | ForEach-Object { @{pid=$_.ProcessId; name=$_.Name; command=$_.CommandLine} })"
         ]), 30)?;
         anyhow::ensure!(
             output.status.success(),
@@ -860,10 +929,11 @@ fn ensure_stopped() -> Result<()> {
                     v["command"].as_str().unwrap_or(""),
                 )
             })
-            .count()
+            .map(|row| row["pid"].as_u64().and_then(|v| u32::try_from(v).ok()).context("Missing Claude process ID"))
+            .collect::<Result<Vec<_>>>()?
     };
     #[cfg(unix)]
-    let count = {
+    let pids = {
         let uid = run_command(Command::new("/usr/bin/id").arg("-u"), 5)?;
         anyhow::ensure!(uid.status.success(), "Could not identify the current user");
         let output = run_command(
@@ -900,8 +970,13 @@ fn ensure_stopped() -> Result<()> {
             .filter(|(pid, name)| {
                 is_claude_process(name, arguments.get(pid).map(String::as_str).unwrap_or(""))
             })
-            .count()
+            .map(|(pid, _)| *pid).collect()
     };
+    Ok(pids)
+}
+
+fn ensure_stopped() -> Result<()> {
+    let count = running_count()?;
     anyhow::ensure!(count == 0, "Quit all Claude Code sessions and Claude windows before capturing or switching ({count} processes found). Restart Claude Code after switching.");
     Ok(())
 }
@@ -943,6 +1018,31 @@ mod tests {
         write_json(&paths.metadata, &json!({"oauthAccount":store.accounts[0].login.account,"projects":{"keep":true},"theme":"dark"})).unwrap();
         save_store(&paths, &store).unwrap();
         (dir, paths, store)
+    }
+
+    #[test]
+    fn adding_another_login_preserves_the_live_login_and_selection() {
+        let (_dir, paths, _) = fixture();
+        let original = read_login(&paths).unwrap().1;
+        save_additional_login(&paths, login("c", "new")).unwrap();
+        save_additional_login(&paths, login("c", "renewed")).unwrap();
+        assert!(save_additional_login(&paths, original.clone()).is_err());
+        assert!(read_login(&paths).unwrap().1 == original);
+        let store = load_store(&paths).unwrap();
+        assert_eq!(store.selected.as_deref(), Some("a"));
+        assert_eq!(store.accounts.len(), 3);
+        assert!(store.accounts[2].login == login("c", "renewed"));
+    }
+
+    #[test]
+    fn adding_first_saved_account_also_captures_the_existing_cli_login() {
+        let (_dir, paths, _) = fixture();
+        save_store(&paths, &Store::default()).unwrap();
+        save_additional_login(&paths, login("c", "new")).unwrap();
+        let store = load_store(&paths).unwrap();
+        assert_eq!(store.accounts.len(), 2);
+        let selected = store.accounts.iter().find(|a| Some(&a.id) == store.selected.as_ref()).unwrap();
+        assert!(selected.login == read_login(&paths).unwrap().1);
     }
 
     #[test]

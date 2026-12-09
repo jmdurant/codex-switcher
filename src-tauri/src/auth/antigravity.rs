@@ -136,7 +136,7 @@ pub fn list_antigravity_accounts() -> Result<Vec<AntigravityAccountInfo>> {
         .collect())
 }
 
-fn read_agy_login() -> Result<(String, Vec<u8>)> {
+pub(super) fn read_agy_login() -> Result<(String, Vec<u8>)> {
     let credential = super::antigravity_cli::read_credential()?;
     let email = super::antigravity_cli::probe_identity()?;
     anyhow::ensure!(
@@ -151,6 +151,28 @@ pub fn capture_agy_account(name: String) -> Result<AntigravityAccountInfo> {
         let (email, credential) = read_agy_login()?;
         store.pending_agy_account_id = None;
         Ok(upsert_agy_account(store, name.trim(), email, &credential))
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn save_current_agy_before_add() -> Result<()> {
+    let live = BASE64.encode(super::antigravity_cli::read_credential()?);
+    let saved = load_store()?;
+    if !saved.accounts.iter().any(|a| a.agy_cli && a.credential_base64 == live) {
+        capture_agy_account(String::new())?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn save_additional_agy_account(email: String, credential: &[u8]) -> Result<()> {
+    with_store(|store| {
+        anyhow::ensure!(!store.accounts.iter().any(|a| a.agy_cli && a.email.as_ref() == Some(&email)),
+            "This agy account is already saved. Choose another Google account.");
+        let active = store.active_agy_account_id.clone();
+        upsert_agy_account(store, "", email, credential);
+        store.active_agy_account_id = active;
+        Ok(())
     })
 }
 
@@ -272,6 +294,19 @@ fn insert_captured_account(
         &snapshot,
         store.active_account_id.as_deref(),
     ))
+}
+
+pub(crate) fn validate_agy_switch_target(id: &str) -> Result<()> {
+    let _lock = lock_operations()?;
+    let store = load_store()?;
+    let target = store.accounts.iter().find(|a| a.id == id && a.agy_cli).context("Saved agy account not found")?;
+    anyhow::ensure!(target.email.is_some() && !BASE64.decode(&target.credential_base64)?.is_empty(),
+        "Capture the target agy account before switching");
+    let (email, _) = read_agy_login()?;
+    anyhow::ensure!(store.accounts.iter().any(|a| a.agy_cli && a.email.as_ref() == Some(&email)),
+        "Capture the current agy account before switching");
+    anyhow::ensure!(target.email.as_ref() != Some(&email), "This agy account is already active");
+    Ok(())
 }
 
 pub fn switch_antigravity_account(account_id: &str, force: bool) -> Result<bool> {

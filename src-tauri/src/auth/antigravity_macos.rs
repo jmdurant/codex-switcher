@@ -89,6 +89,12 @@ fn is_antigravity(executable: &str) -> bool {
         || executable.contains("/Antigravity IDE.app/Contents/")
 }
 
+pub(super) fn switch_blockers() -> Result<Vec<(u32, bool)>> {
+    let uid = current_uid()?;
+    Ok(processes()?.into_iter().filter(|p| p.uid == uid && is_antigravity(&p.executable))
+        .map(|p| (p.pid, Path::new(&p.executable).file_name().is_some_and(|name| name == "agy"))).collect())
+}
+
 pub fn running() -> Result<Vec<String>> {
     let uid = current_uid()?;
     Ok(processes()?

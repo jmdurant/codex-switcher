@@ -132,7 +132,7 @@ export function sessionIdFromCommand(commandLine: string): string | undefined {
   if (tool === "agy" || tool === "claude") {
     let tokens: string[];
     try { tokens = literalTokens(commandLine); } catch { return undefined; }
-    const options = tool === "agy" ? ["--conversation"] : ["--resume", "-r", "--session-id"];
+    const options = tool === "agy" ? ["--conversation", "--resume", "-r"] : ["--resume", "-r", "--session-id"];
     for (let index = 1; index < tokens.length; index++) {
       const [option, inline] = tokens[index].split("=", 2);
       if (option === "--") break;
@@ -200,10 +200,10 @@ const providerOptions = {
   claude: new Set(["--model", "--effort", "--permission-mode"]),
   agy: new Set(["--model", "--effort", "--mode"]),
 };
-const providerFlags = { claude: new Set<string>(), agy: new Set(["--sandbox"]) };
+const providerFlags = { claude: new Set(["--dangerously-skip-permissions"]), agy: new Set(["--sandbox", "--dangerously-skip-permissions"]) };
 
-function providerLaunch(tokens: string[], tool: "claude" | "agy"): ResumeLaunch {
-  const idOptions = tool === "agy" ? ["--conversation"] : ["--resume", "-r", "--session-id"];
+export function providerLaunch(tokens: readonly string[], tool: "claude" | "agy"): ResumeLaunch {
+  const idOptions = tool === "agy" ? ["--conversation", "--resume", "-r"] : ["--resume", "-r", "--session-id"];
   const args: string[] = [];
   for (let index = 1; index < tokens.length; index++) {
     const token = tokens[index];

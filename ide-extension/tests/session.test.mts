@@ -108,3 +108,14 @@ test("recognizes macOS and Linux installation paths including quoted spaces", ()
   assert.equal(classifyCommand("/usr/local/bin/agy"), "agy");
   assert.equal(classifyCommand("/usr/bin/echo /opt/homebrew/bin/codex"), undefined);
 });
+
+test("provider resume preserves explicitly selected permissions and normalizes agy aliases", () => {
+  const id = "01991234-1234-7123-8123-123456789abc";
+  for (const tool of ["agy", "claude"] as const) {
+    const command = `${tool} -r ${id} --dangerously-skip-permissions`;
+    assert.equal(sessionIdFromCommand(command), id);
+    assert.deepEqual(resumeInvocation(tool, id, undefined, launchFromCommand(command)).args,
+      [tool === "agy" ? "--conversation" : "--resume", id, "--dangerously-skip-permissions"]);
+    assert.equal(resumeInvocation(tool, id).args.includes("--dangerously-skip-permissions"), false);
+  }
+});

@@ -79,7 +79,7 @@ fn bridge_dir() -> Result<PathBuf> {
 }
 
 /// Only exact session IDs with known owning terminals qualify for agent-driven interruption.
-pub(crate) fn captured_terminal_pids(request_id: &str) -> Result<Vec<u32>> {
+pub(crate) fn captured_terminal_sessions(request_id: &str, tool: &str) -> Result<Vec<(u32, Uuid)>> {
     Uuid::parse_str(request_id)?;
     let root = bridge_dir()?.join("responses");
     let mut pids = Vec::new();
@@ -88,12 +88,28 @@ pub(crate) fn captured_terminal_pids(request_id: &str) -> Result<Vec<u32>> {
         if value["requestId"] != request_id || value["version"] != PROTOCOL_VERSION { continue; }
         if let Some(sessions) = value["sessions"].as_array() {
             for session in sessions {
-                if session["tool"] != "codex" || session["sessionId"].as_str().is_none_or(|id|Uuid::parse_str(id).is_err()) { continue; }
-                if let Some(pid) = session["terminalProcessId"].as_u64().filter(|pid|*pid>0 && *pid<=u32::MAX as u64) { pids.push(pid as u32); }
+                if session["tool"] != tool { continue; }
+                let Some(id) = session["sessionId"].as_str().and_then(|s| Uuid::parse_str(s).ok()) else { continue };
+                if let Some(pid) = session["terminalProcessId"].as_u64().filter(|pid|*pid>0 && *pid<=u32::MAX as u64) { pids.push((pid as u32, id)); }
             }
         }
     }
     Ok(pids)
+}
+
+/// On a partial close, release only conversations whose original process exited.
+pub(super) fn retain_stopped_sessions(request_id: &str, stopped: &[u32]) -> Result<()> {
+    Uuid::parse_str(request_id)?;
+    for entry in fs::read_dir(bridge_dir()?.join("responses"))? {
+        let path = entry?.path();
+        if !path.file_name().and_then(|v| v.to_str()).is_some_and(|v| v.starts_with(&format!("{request_id}-")) && v.ends_with(".json")) { continue; }
+        let mut response: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let sessions = response["sessions"].as_array_mut().context("Missing captured sessions")?;
+        sessions.retain(|s| s["terminalProcessId"].as_u64().and_then(|pid| u32::try_from(pid).ok()).is_some_and(|pid| stopped.contains(&pid)));
+        response["capturedSessions"] = sessions.len().into();
+        crate::auth::atomic::write_private(&path, &serde_json::to_vec(&response)?)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn resume_outcome(request_id: &str, expected: usize) -> Result<serde_json::Value> {
@@ -280,8 +296,12 @@ pub async fn prepare_ide_resume(tool: String) -> Result<IdeResumePreparation, St
         tokio::time::sleep(POLL_INTERVAL).await;
     };
 
+    let mut diagnostics: Vec<_> = responses.iter().flat_map(|response| response.diagnostics.iter().cloned()).collect();
+    if !expected_clients.iter().all(|id| responses.iter().any(|r| &r.client_id == id)) {
+        diagnostics.push("An IDE did not finish capturing its sessions.".into());
+    }
     Ok(IdeResumePreparation {
-        diagnostics: responses.iter().flat_map(|response| response.diagnostics.iter().cloned()).collect(),
+        diagnostics,
         request_id: Some(request_id),
         captured_sessions: responses
             .iter()

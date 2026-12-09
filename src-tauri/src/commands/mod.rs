@@ -11,6 +11,7 @@ pub mod claude;
 pub mod ide_bridge;
 pub mod oauth;
 pub mod process;
+pub mod provider_switch;
 pub mod usage;
 pub mod window;
 

@@ -21,6 +21,7 @@ const compiled = await build({
       export { ownerForTerminal } from ${JSON.stringify(path.resolve("src/sessionDiscovery.ts"))};
       export async function discoverSessions() { return globalThis.getTestOwners(); }
       export async function discoverUnixCodexProcesses() { return []; }
+      export async function linuxProviderForTerminal() { return undefined; }
       export async function claudeSessionForTerminal() { return undefined; }
     `, resolveDir: process.cwd() }));
   } }],

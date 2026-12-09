@@ -244,7 +244,7 @@ pub(crate) async fn coordinated_switch(
             }
             if require_capture { crate::mcp::check_switch_policy(account_id,true)?; }
             let id = preparation.as_ref().and_then(|p|p.request_id.as_deref()).ok_or("Missing resume capture")?;
-            let terminals = super::ide_bridge::captured_terminal_pids(id).map_err(|e|e.to_string())?;
+            let terminals = super::ide_bridge::captured_terminal_sessions(id, "codex").map_err(|e|e.to_string())?.into_iter().map(|(pid, _)| pid).collect();
             let killed = super::process::kill_captured_codex_processes(terminals).await?;
             stopped_captured_processes = !killed.killed_pids.is_empty();
             if !killed.failed_pids.is_empty() { return Err("Some Codex processes could not be stopped".into()); }

@@ -26,6 +26,7 @@ export interface AntigravityAccountInfo {
 }
 
 export interface ClaudeAccountInfo {
+  usage?: ClaudeUsage | null;
   id: string;
   name: string;
   email: string | null;
