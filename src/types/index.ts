@@ -20,7 +20,7 @@ export interface AntigravityAccountInfo {
   name: string;
   email: string | null;
   is_active: boolean;
-  linux_agy: boolean;
+  agy_cli: boolean;
   created_at: string;
   last_used_at: string | null;
 }

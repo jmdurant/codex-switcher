@@ -99,14 +99,17 @@ pub(super) fn agy_path() -> Result<std::ffi::OsString> {
     #[cfg(target_os = "macos")]
     let paths = paths.chain(["/opt/homebrew/bin".into(), "/usr/local/bin".into()]);
     Ok(std::env::join_paths(paths)?)
-
 }
 
 pub(super) fn provider_executable(name: &str) -> Result<std::path::PathBuf> {
     let filename = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-    std::env::split_paths(&agy_path()?).filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(&filename)).find(|file| file.is_file())
-        .with_context(|| format!("Could not find {filename}. Install the native CLI and restart the switcher."))
+    std::env::split_paths(&agy_path()?)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(&filename))
+        .find(|file| file.is_file())
+        .with_context(|| {
+            format!("Could not find {filename}. Install the native CLI and restart the switcher.")
+        })
 }
 
 impl AgyUsageInfo {
@@ -122,8 +125,13 @@ pub(super) fn read_usage(credential: &[u8]) -> Result<AgyUsageInfo> {
         "The agy login changed before checking quota"
     );
     let mut output = tempfile::tempfile()?;
-    let mut child = Command::new(provider_executable("agy")?)
-        .args(["usage", "--json"])
+    let mut command = Command::new(provider_executable("agy")?);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(crate::commands::process::CREATE_NO_WINDOW);
+    }
+    let mut child = command.args(["usage", "--json"])
         .env("PATH", agy_path()?)
         .stdin(Stdio::null())
         .stdout(output.try_clone()?)
@@ -166,7 +174,9 @@ pub(super) fn read_usage(credential: &[u8]) -> Result<AgyUsageInfo> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use super::agy_linux::{has_credential, read_credential, replace_credential, restore_missing_credential};
+pub(crate) use super::agy_linux::{
+    has_credential, read_credential, replace_credential, restore_missing_credential,
+};
 
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) use super::antigravity::read_antigravity_credential as read_credential;
@@ -177,19 +187,28 @@ pub(crate) fn has_credential() -> Result<bool> {
         Ok(_) => Ok(true),
         Err(error) => {
             #[cfg(windows)]
-            let missing = error.downcast_ref::<std::io::Error>()
+            let missing = error
+                .downcast_ref::<std::io::Error>()
                 .is_some_and(|cause| cause.raw_os_error() == Some(1168));
             #[cfg(target_os = "macos")]
-            let missing = error.downcast_ref::<security_framework::base::Error>()
+            let missing = error
+                .downcast_ref::<security_framework::base::Error>()
                 .is_some_and(|cause| cause.code() == -25300);
-            if missing { Ok(false) } else { Err(error) }
+            if missing {
+                Ok(false)
+            } else {
+                Err(error)
+            }
         }
     }
 }
 
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn replace_credential(expected: &[u8], replacement: &[u8]) -> Result<()> {
-    ensure!(read_credential()? == expected, "The agy login changed during the switch");
+    ensure!(
+        read_credential()? == expected,
+        "The agy login changed during the switch"
+    );
     super::antigravity::write_antigravity_credential(replacement)
 }
 
@@ -197,15 +216,19 @@ pub(crate) fn replace_credential(expected: &[u8], replacement: &[u8]) -> Result<
 pub(crate) fn restore_missing_credential(previous: &[u8]) -> Result<()> {
     if !has_credential()? {
         ensure_stopped()?;
-        if !has_credential()? { super::antigravity::write_antigravity_credential(previous)?; }
+        if !has_credential()? {
+            super::antigravity::write_antigravity_credential(previous)?;
+        }
     }
     Ok(())
 }
 
 #[cfg(any(windows, target_os = "macos"))]
 pub(super) fn ensure_stopped() -> Result<()> {
-    ensure!(super::antigravity::check_antigravity_processes()?.can_switch,
-        "Quit agy and Antigravity before switching the agy login");
+    ensure!(
+        super::antigravity::check_antigravity_processes()?.can_switch,
+        "Quit agy and Antigravity before switching the agy login"
+    );
     Ok(())
 }
 
@@ -267,14 +290,18 @@ pub(super) fn probe_identity() -> Result<String> {
         shell_quote(&identity)
     );
     #[cfg(windows)]
-    let command = r#"type nul >nul && "%SWITCHER_PROBE_EXE%" --agy-account-probe "%SWITCHER_PROBE_FILE%""#;
+    let command =
+        r#"type nul >nul && "%SWITCHER_PROBE_EXE%" --agy-account-probe "%SWITCHER_PROBE_FILE%""#;
     let settings = serde_json::json!({
         "statusLine": { "type": "command", "command": command, "enabled": true }
     });
     let mut command = CommandBuilder::new(provider_executable("agy")?);
     command.args(["--settings", &settings.to_string()]);
     #[cfg(windows)]
-    { command.env("SWITCHER_PROBE_EXE", std::env::current_exe()?); command.env("SWITCHER_PROBE_FILE", &identity); }
+    {
+        command.env("SWITCHER_PROBE_EXE", std::env::current_exe()?);
+        command.env("SWITCHER_PROBE_FILE", &identity);
+    }
     command.env("TERM", "xterm-256color");
     command.env("PATH", agy_path()?);
 

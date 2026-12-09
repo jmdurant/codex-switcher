@@ -28,15 +28,62 @@ export async function discoverSessions(scriptPath: string): Promise<SessionOwner
   return parseOwners(JSON.parse(stdout.replace(/^\uFEFF/, "")));
 }
 
+interface NativeProcess { pid: number; parent: number; born: number }
+
+// Only accept a registration created during this process lifetime. macOS ps
+// rounds birth times down to whole seconds, so use the upper bound there.
+export function registrationOwnsTerminal(rows: ReadonlyMap<number, NativeProcess>, pid: number,
+  registeredAt: number, terminalPid: number, precisionMs: number): boolean {
+  let child = rows.get(pid);
+  if (!child || !Number.isFinite(registeredAt) || !Number.isFinite(child.born) ||
+      registeredAt < child.born + precisionMs || registeredAt > Date.now()) return false;
+  const visited = new Set<number>();
+  while (child && !visited.has(child.pid)) {
+    visited.add(child.pid);
+    const parent = rows.get(child.parent);
+    if (!parent || !Number.isFinite(parent.born) || parent.born > child.born) return false;
+    if (parent.pid === terminalPid) return true;
+    child = parent;
+  }
+  return false;
+}
+
+async function nativeProcessTimes(): Promise<Map<number, NativeProcess>> {
+  let rows: NativeProcess[];
+  if (process.platform === "win32") {
+    const ps = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const script = `$ErrorActionPreference='Stop'; Get-CimInstance Win32_Process | Where-Object CreationDate | ForEach-Object { '{0} {1} {2}' -f $_.ProcessId,$_.ParentProcessId,([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() }`;
+    const {stdout} = await promisify(execFile)(ps, ["-NoProfile", "-NonInteractive", "-Command", script], {windowsHide:true, timeout:8000});
+    rows = stdout.trim().split(/\r?\n/).map(line => {
+      const [pid, parent, born] = line.trim().split(/\s+/).map(Number);
+      return {pid, parent, born};
+    });
+  } else {
+    const {stdout} = await promisify(execFile)("/bin/ps", ["-axo","pid=,ppid=,lstart="], {env:{...process.env, LC_ALL:"C", TZ:"UTC"}, timeout:3000});
+    rows = stdout.split("\n").flatMap(line => {
+      const m = line.trim().match(/^(\d+)\s+(\d+)\s+(.+)$/);
+      return m ? [{pid:Number(m[1]),parent:Number(m[2]),born:Date.parse(m[3] + " UTC")}] : [];
+    });
+  }
+  return new Map(rows.map(row => [row.pid, row]));
+}
+
 export async function claudeSessionForTerminal(config: string, terminalPid: number, cwd: string): Promise<string | undefined> {
-  if (process.platform !== "linux") return undefined;
+  if (!["linux", "darwin", "win32"].includes(process.platform)) return undefined;
   const folder = path.join(config, "sessions");
   const entries = await fs.readdir(folder).catch(() => [] as string[]);
+  if (!entries.length) return undefined;
+  const native = process.platform === "linux" ? undefined : await nativeProcessTimes().catch(() => new Map<number, NativeProcess>());
+  const canonical = (value: string) => process.platform === "win32" ? path.normalize(value).toLowerCase() : path.normalize(value);
   const owners = await Promise.all(entries.filter(name => /^\d+\.json$/.test(name)).map(async name => {
     try {
       const record = JSON.parse(await fs.readFile(path.join(folder, name), "utf8"));
-      if (`${record.pid}.json` !== name || !SESSION_ID.test(record.sessionId) || record.cwd !== cwd) return undefined;
+      if (`${record.pid}.json` !== name || !SESSION_ID.test(record.sessionId) || typeof record.cwd !== "string" || canonical(record.cwd) !== canonical(cwd)) return undefined;
       let pid = Number(record.pid);
+      if (native) {
+        return registrationOwnsTerminal(native, pid, record.startedAt, terminalPid, process.platform === "darwin" ? 1000 : 1)
+          ? String(record.sessionId).toLowerCase() : undefined;
+      }
       for (let depth = 0; depth < 32 && pid > 1; depth++) {
         const stat = await fs.readFile(`/proc/${pid}/stat`, "utf8");
         const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");

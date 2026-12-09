@@ -4,7 +4,11 @@ use anyhow::{Context, Result};
 use std::{collections::HashSet, path::Path, process::Command};
 
 pub fn read_credential() -> Result<Vec<u8>> {
-    let credential = security_framework::passwords::get_generic_password("gemini", "antigravity")
+    read_service("gemini")
+}
+
+pub(super) fn read_service(service: &str) -> Result<Vec<u8>> {
+    let credential = security_framework::passwords::get_generic_password(service, "antigravity")
         .context("Could not read the Antigravity session from Keychain; sign in to Antigravity or agy and allow Keychain access")?;
     anyhow::ensure!(
         !credential.is_empty(),
@@ -14,12 +18,16 @@ pub fn read_credential() -> Result<Vec<u8>> {
 }
 
 pub fn write_credential(value: &[u8]) -> Result<()> {
+    write_service("gemini", value)
+}
+
+pub(super) fn write_service(service: &str, value: &[u8]) -> Result<()> {
     anyhow::ensure!(
         !value.is_empty(),
         "The stored Antigravity credential is empty"
     );
     // Update in place through Security.framework; never put tokens in argv.
-    security_framework::passwords::set_generic_password("gemini", "antigravity", value)
+    security_framework::passwords::set_generic_password(service, "antigravity", value)
         .context("Could not update the Antigravity session in Keychain")
 }
 

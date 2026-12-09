@@ -32,7 +32,7 @@ export function AgentAccessSettings({ accounts }: { accounts: AccountInfo[] }) {
         ? invokeBackend<ClaudeState>("get_claude_state").then((state) => state.accounts.map((a) => ({ id: a.id, label: `Claude · ${a.name}` }))).catch(() => [])
         : [],
       connection.agy_supported && connection.settings.allow_agy_switch
-        ? invokeBackend<AntigravityAccountInfo[]>("list_antigravity_accounts").then((list) => list.filter((a) => a.linux_agy).map((a) => ({ id: a.id, label: `agy · ${a.name}` }))).catch(() => [])
+        ? invokeBackend<AntigravityAccountInfo[]>("list_antigravity_accounts").then((list) => list.filter((a) => a.agy_cli).map((a) => ({ id: a.id, label: `agy · ${a.name}` }))).catch(() => [])
         : [],
     ]).then(([claude, agy]) => { if (!stopped) setProviderAccounts([...claude, ...agy]); });
     return () => { stopped = true; };

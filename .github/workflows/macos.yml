@@ -34,6 +34,9 @@ jobs:
       - run: pnpm build
       - run: node --experimental-strip-types --test tests/*.test.ts
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
+      - name: Check isolated native agy credential switch and rollback
+        if: runner.os == 'Windows' || runner.os == 'macOS'
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib native_credential_switch_and_rollback -- --ignored
       - run: cargo check --locked --manifest-path src-tauri/Cargo.toml --bins
       - run: pnpm --dir ide-extension run package
       - name: Build unsigned app for local testing

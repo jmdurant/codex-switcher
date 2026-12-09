@@ -185,7 +185,7 @@ export function AntigravityAccounts({ autoEnabled, onAutoStatus }: {
 
   const visibleModels = usage?.models.filter((model) => !hiddenModelIds.has(model.model_id)) ?? [];
 
-  const agyAccounts = accounts.filter((account) => account.linux_agy);
+  const agyAccounts = accounts.filter((account) => account.agy_cli);
   const agyAccountId = agyAccounts.find((account) => account.is_active)?.id ?? null;
   const [agyUsage, setAgyUsage] = useState<{ accountId: string | null; usage: AgyUsageInfo } | null>(null);
   const [agyUsageError, setAgyUsageError] = useState<string | null>(null);
@@ -369,7 +369,7 @@ export function AntigravityAccounts({ autoEnabled, onAutoStatus }: {
 
   const accountGroups = [
     { title: "Saved agy CLI accounts", accounts: agyAccounts },
-    { title: "Saved Antigravity IDE profiles", accounts: accounts.filter((account) => !account.linux_agy) },
+    { title: "Saved Antigravity IDE profiles", accounts: accounts.filter((account) => !account.agy_cli) },
   ];
 
   return (
@@ -397,24 +397,24 @@ export function AntigravityAccounts({ autoEnabled, onAutoStatus }: {
           >
             {capturing ? "Capturing..." : "Capture agy"}
           </button>
-            <button
-              onClick={() => void capture(true, true)}
-              disabled={capturing || workingId !== null || auto.checking}
-              className="shrink-0 rounded-lg border border-gray-300 px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-100 disabled:opacity-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-gray-800"
-            >
-              Add agy account
-            </button>
-            <button
-              onClick={() => void capture(false)}
-              disabled={capturing || auto.checking}
-              className="shrink-0 rounded-lg border border-gray-300 px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-100 disabled:opacity-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-gray-800"
-            >
-              Capture IDE
-            </button>
+          <button
+            onClick={() => void capture(true, true)}
+            disabled={capturing || workingId !== null || auto.checking}
+            className="shrink-0 rounded-lg border border-gray-300 px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-100 disabled:opacity-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-gray-800"
+          >
+            Add agy account
+          </button>
+          <button
+            onClick={() => void capture(false)}
+            disabled={capturing || auto.checking}
+            className="shrink-0 rounded-lg border border-gray-300 px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-100 disabled:opacity-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-gray-800"
+          >
+            Capture IDE
+          </button>
         </div>
       </div>
 
-      {<div className="mt-4 rounded-xl border border-gray-200 bg-white p-5 shadow-sm dark:border-gray-700 dark:bg-gray-900">
+      <div className="mt-4 rounded-xl border border-gray-200 bg-white p-5 shadow-sm dark:border-gray-700 dark:bg-gray-900">
         <div className="mb-3 flex items-start justify-between gap-3">
           <div>
             <h3 className="text-sm font-semibold text-gray-900 dark:text-gray-100">agy quota</h3>
@@ -442,7 +442,7 @@ export function AntigravityAccounts({ autoEnabled, onAutoStatus }: {
               : "Sign in to your other Google account in agy and click Capture agy to make it available for switching."}
           </p>
         )}
-      </div>}
+      </div>
 
       {usage && <div className="mt-4 rounded-xl border border-emerald-400 bg-white p-5 shadow-sm dark:bg-gray-900">
         <div className="mb-3 flex items-start justify-between gap-3">
@@ -550,7 +550,7 @@ export function AntigravityAccounts({ autoEnabled, onAutoStatus }: {
         <div key={group.title} className="mt-4 space-y-3">
           {group.title && <h3 className="text-sm font-semibold text-gray-900 dark:text-gray-100">{group.title}</h3>}
           {group.accounts.map((account) => {
-            const active = account.linux_agy && currentAgyUsage?.email
+            const active = account.agy_cli && currentAgyUsage?.email
               ? account.email === currentAgyUsage.email
               : account.is_active;
             return (
@@ -578,13 +578,13 @@ export function AntigravityAccounts({ autoEnabled, onAutoStatus }: {
                 {account.email && account.email !== account.name && <p className="truncate text-xs text-gray-500 dark:text-gray-400">{account.email}</p>}
                 </div>
               </div>
-              {(!active || (account.linux_agy && !currentAgyUsage?.email)) && (
+              {(!active || (account.agy_cli && !currentAgyUsage?.email)) && (
                 <button
                   onClick={() => void switchAccount(account.id)}
                   disabled={workingId !== null || capturing || auto.checking}
                   className="rounded-lg border border-gray-300 px-3 py-1.5 text-sm font-medium text-gray-700 transition-colors hover:bg-gray-100 disabled:opacity-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-gray-800"
                 >
-                  {workingId === account.id ? "Switching..." : account.linux_agy ? "Switch agy" : "Switch IDE"}
+                  {workingId === account.id ? "Switching..." : account.agy_cli ? "Switch agy" : "Switch IDE"}
                 </button>
               )}
               <button

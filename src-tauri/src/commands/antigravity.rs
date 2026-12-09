@@ -68,7 +68,7 @@ pub async fn capture_current_antigravity_account(
     .await
     .map_err(|error| error.to_string())?
     .map_err(|error| format!("{error:#}"))?;
-    if account.linux_agy {
+    if account.agy_cli {
         crate::tray::refresh_agy_usage(_app);
     }
     Ok(account)
@@ -99,7 +99,7 @@ pub async fn delete_antigravity_account(
     let agy_account = list_snapshots().is_ok_and(|accounts| {
         accounts
             .iter()
-            .any(|account| account.id == account_id && account.linux_agy)
+            .any(|account| account.id == account_id && account.agy_cli)
     });
     delete_snapshot(&account_id).map_err(|error| error.to_string())?;
     if agy_account {

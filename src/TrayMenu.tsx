@@ -3,6 +3,8 @@ import type {
   AccountInfo,
   AccountUsageStats,
   AntigravityUsageInfo,
+  AgyUsageInfo,
+  AntigravityAccountInfo,
   ClaudeState,
   UsageInfo,
 } from "./types";
@@ -143,6 +145,8 @@ function TrayMenu() {
   const [error, setError] = useState<string | null>(null);
   const [usageById, setUsageById] = useState<Record<string, UsageInfo>>({});
   const [statsById, setStatsById] = useState<Record<string, AccountUsageStats>>({});
+  const [agyUsage, setAgyUsage] = useState<AgyUsageInfo | null>(null);
+  const [agyAccounts, setAgyAccounts] = useState<AntigravityAccountInfo[]>([]);
   const [antigravityUsage, setAntigravityUsage] = useState<AntigravityUsageInfo | null>(null);
   const [claudeState, setClaudeState] = useState<ClaudeState | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -223,12 +227,28 @@ function TrayMenu() {
   }, []);
 
   const loadAntigravityUsage = useCallback(async () => {
+    const [agy, accounts] = await Promise.all([
+      invokeBackend<AgyUsageInfo>("get_agy_usage").catch(() => null),
+      invokeBackend<AntigravityAccountInfo[]>("list_antigravity_accounts").catch(() => []),
+    ]);
+    setAgyUsage(agy);
+    setAgyAccounts(accounts.filter(account => account.agy_cli));
     try {
       setAntigravityUsage(await invokeBackend<AntigravityUsageInfo>("get_antigravity_usage"));
     } catch {
       setAntigravityUsage(null);
     }
   }, []);
+
+  const selectProvider = async (provider: "agy" | "claude", accountId: string) => {
+    try {
+      await invokeBackend("open_main_window");
+      const { emitTo } = await import("@tauri-apps/api/event");
+      await emitTo("main", "provider-tray-action", {provider, accountId});
+    } catch (error) {
+      setError(formatError(error));
+    }
+  };
 
   const loadClaudeUsage = useCallback(async () => {
     try { setClaudeState(await invokeBackend<ClaudeState>("get_claude_state")); }
@@ -544,6 +564,18 @@ function TrayMenu() {
             <ClaudeUsageView usage={claudeState.usage} />
           </div>
         )}
+        {(agyUsage || agyAccounts.length > 0) && <section className="mt-2 border-t px-2 pt-2 text-xs dark:border-gray-800">
+          <strong>agy{agyUsage?.email && ` · ${agyUsage.email}`}</strong>
+          {([["Gemini", agyUsage?.gemini], ["Claude and GPT", agyUsage?.claude_and_gpt]] as const).map(([name, group]) =>
+            group && <p key={name}>{name} · 5h {group.five_hour?.remaining_percent ?? "—"}% · Week {group.weekly?.remaining_percent ?? "—"}%</p>)}
+          {agyAccounts.map(account => <button key={account.id} className="block py-1" disabled={!!agyUsage?.email && account.email === agyUsage.email}
+            onClick={() => void selectProvider("agy", account.id)}>{account.name}</button>)}
+        </section>}
+        {!!claudeState?.accounts.length && <section className="mt-2 border-t px-2 pt-2 text-xs dark:border-gray-800">
+          <strong>Claude{claudeState.current_email && ` · ${claudeState.current_email}`}</strong>
+          {claudeState.accounts.map(account => <button key={account.id} className="block py-1" disabled={account.matches_login || account.needs_login}
+            onClick={() => void selectProvider("claude", account.id)}>{account.name}</button>)}
+        </section>}
         {antigravityUsage && (
           <div className="mt-2 border-t border-gray-100 px-2 pt-2 dark:border-gray-800">
             <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">

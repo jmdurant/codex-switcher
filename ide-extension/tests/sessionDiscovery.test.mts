@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ownerForTerminal, parseOwners, lsofNames, sessionFromOpenFiles } from "../src/sessionDiscovery.ts";
+import { registrationOwnsTerminal, ownerForTerminal, parseOwners, lsofNames, sessionFromOpenFiles } from "../src/sessionDiscovery.ts";
 
 const a = "01991234-1234-7123-8123-123456789abc";
 const b = "01991234-1234-7123-8123-123456789def";
@@ -33,4 +33,14 @@ test("duplicate lock-owner rows do not make an exact match ambiguous", () => {
 test("invalid native discovery output cannot become a binding", () => {
   assert.throws(()=>parseOwners({}));
   assert.deepEqual(parseOwners([null,{sessionId:'bad',processId:1,ancestors:[11]}, {sessionId:a,processId:-1,ancestors:[11]}, {sessionId:a,processId:1,ancestors:['11']}]),[]);
+});
+
+test("native Claude registration must belong to the current PID lifetime and exact terminal", () => {
+  const rows = new Map([[11, {pid:11,parent:1,born:1000}], [22, {pid:22,parent:11,born:2000}]]);
+  assert.equal(registrationOwnsTerminal(rows, 22, 3100, 11, 1000), true);
+  assert.equal(registrationOwnsTerminal(rows, 22, 2300, 11, 1000), false);
+  assert.equal(registrationOwnsTerminal(rows, 22, 1900, 11, 1), false);
+  assert.equal(registrationOwnsTerminal(rows, 22, 3100, 12, 1), false);
+  rows.get(11)!.born = 4000;
+  assert.equal(registrationOwnsTerminal(rows, 22, 3100, 11, 1), false);
 });

@@ -55,28 +55,66 @@ fn open_terminal(provider: ProviderLogin) -> Result<()> {
     let receipt_path = exchange.path().join("receipt.json");
     let executable = std::env::current_exe()?;
     launch_helper(&executable, provider.cli(), &receipt_path)?;
-    let receipt: LoginReceipt = serde_json::from_slice(&std::fs::read(&receipt_path)
-        .context("The sign-in window closed before the login was captured")?)?;
-    if let Some(error) = receipt.error { bail!(error); }
+    let receipt: LoginReceipt = serde_json::from_slice(
+        &std::fs::read(&receipt_path)
+            .context("The sign-in window closed before the login was captured")?,
+    )?;
+    if let Some(error) = receipt.error {
+        bail!(error);
+    }
     Ok(())
 }
 
 #[cfg(target_os = "macos")]
 fn launch_helper(executable: &Path, provider: &str, receipt: &Path) -> Result<()> {
-    let script = r#"on run argv
-        set cmd to quoted form of (item 1 of argv) & " --provider-login " & quoted form of (item 2 of argv) & " " & quoted form of (item 3 of argv)
-        tell application "Terminal"
-            activate
-            set loginTab to do script cmd
-            delay 1
-            repeat while busy of loginTab
-                delay 0.3
-            end repeat
-        end tell
-    end run"#;
-    let status = Command::new("/usr/bin/osascript").args(["-e", script])
-        .arg(executable).arg(provider).arg(receipt).status()?;
-    ensure!(status.success(), "Terminal could not complete the provider sign-in");
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let script = receipt.with_file_name("Provider sign-in.command");
+    let started = receipt.with_file_name("started");
+    let quote = |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', "'\"'\"'"));
+    // LaunchServices opens the script in Terminal without an Apple Events grant.
+    // exec preserves the PID, allowing closure of just this tab to cancel the wait.
+    let body = format!(
+        "#!/bin/sh\nprintf '%s' \"$$\" > {}\nexec {} --provider-login {} {}\n",
+        quote(&started),
+        quote(executable),
+        provider,
+        quote(receipt)
+    );
+    std::fs::write(&script, body)?;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))?;
+    ensure!(
+        Command::new("/usr/bin/open")
+            .args(["-a", "Terminal"])
+            .arg(script)
+            .status()?
+            .success(),
+        "Could not launch Terminal for sign-in"
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !receipt.try_exists()? {
+        if let Some(pid) = std::fs::read_to_string(&started)
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            let running = Command::new("/bin/kill")
+                .args(["-0", &pid.to_string()])
+                .output()?
+                .status
+                .success();
+            ensure!(
+                running || receipt.try_exists()?,
+                "The sign-in terminal closed before capture"
+            );
+        } else {
+            ensure!(
+                Instant::now() < deadline,
+                "Terminal did not start the provider sign-in"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
     Ok(())
 }
 
@@ -85,12 +123,15 @@ fn launch_helper(executable: &Path, provider: &str, receipt: &Path) -> Result<()
     use std::os::windows::process::CommandExt;
     // A console PowerShell waits for the GUI-subsystem helper. The helper
     // opens this console's handles for the interactive provider CLI.
-    let status = crate::commands::process::windows_system32_command("WindowsPowerShell/v1.0/powershell.exe")
+    let status = crate::commands::process::windows_powershell_command()
         .creation_flags(0x00000010)
         .args(["-NoProfile", "-Command", "& $env:SWITCHER_LOGIN_EXE --provider-login $env:SWITCHER_LOGIN_PROVIDER $env:SWITCHER_LOGIN_RECEIPT | Out-Null; exit $LASTEXITCODE"])
         .env("SWITCHER_LOGIN_EXE", executable).env("SWITCHER_LOGIN_PROVIDER", provider)
         .env("SWITCHER_LOGIN_RECEIPT", receipt).status()?;
-    ensure!(status.success(), "Could not open the provider sign-in console");
+    ensure!(
+        status.success(),
+        "Could not open the provider sign-in console"
+    );
     Ok(())
 }
 
@@ -110,7 +151,9 @@ fn launch_helper(executable: &Path, provider: &str, receipt: &Path) -> Result<()
         {
             Ok(_) => return Ok(()),
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
-            Err(error) => return Err(error).context("Could not open the provider sign-in terminal"),
+            Err(error) => {
+                return Err(error).context("Could not open the provider sign-in terminal")
+            }
         }
     }
     bail!("No supported terminal found. Open the CLI, sign in, then use Capture in the switcher.")
@@ -118,7 +161,11 @@ fn launch_helper(executable: &Path, provider: &str, receipt: &Path) -> Result<()
 
 pub fn run_in_terminal(provider: &OsStr, receipt: &Path) -> Result<()> {
     #[cfg(windows)]
-    unsafe { windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS); }
+    unsafe {
+        windows_sys::Win32::System::Console::AttachConsole(
+            windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
+        );
+    }
     let provider = match provider.to_str() {
         Some("claude") => ProviderLogin::Claude,
         Some("agy") => ProviderLogin::Agy,
@@ -148,11 +195,14 @@ fn sign_in_and_capture(provider: ProviderLogin) -> Result<()> {
     };
     let home = dirs::home_dir().context("Could not find your home directory")?;
     let mut command = Command::new(super::antigravity_cli::provider_executable(provider.cli())?);
-    command.current_dir(&home).env("PATH", super::antigravity_cli::agy_path()?);
+    command
+        .current_dir(&home)
+        .env("PATH", super::antigravity_cli::agy_path()?);
     #[cfg(windows)]
     {
         use std::fs::OpenOptions;
-        command.stdin(std::fs::File::open("CONIN$")?)
+        command
+            .stdin(std::fs::File::open("CONIN$")?)
             .stdout(OpenOptions::new().write(true).open("CONOUT$")?)
             .stderr(OpenOptions::new().write(true).open("CONOUT$")?);
     }

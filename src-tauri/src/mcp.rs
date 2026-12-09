@@ -704,17 +704,17 @@ fn provider_quota_options(args: QuotaArgs, settings: AgentAccess) -> Result<Valu
         }
         Provider::Agy => {
             let saved = auth::list_antigravity_accounts()?;
-            let usage = if settings.allow_all_accounts || saved.iter().any(|account| account.linux_agy && account.is_active && allowed(&account.id)) {
+            let usage = if settings.allow_all_accounts || saved.iter().any(|account| account.agy_cli && account.is_active && allowed(&account.id)) {
                 auth::get_live_agy_usage().ok()
             } else { None };
             let live_email = usage.as_ref().and_then(|report| report.email.as_deref());
             let captured_id = live_email.and_then(|email| saved.iter().find(|account| {
-                account.linux_agy && account.email.as_deref() == Some(email)
+                account.agy_cli && account.email.as_deref() == Some(email)
             })).map(|account| account.id.as_str());
             if settings.allow_all_accounts && usage.is_some() {
                 current_login_status = if captured_id.is_some() {
                     Some("captured")
-                } else if live_email.is_some() || !saved.iter().any(|account| account.linux_agy) {
+                } else if live_email.is_some() || !saved.iter().any(|account| account.agy_cli) {
                     Some("signed_in_not_captured")
                 } else { None };
             }
@@ -724,7 +724,7 @@ fn provider_quota_options(args: QuotaArgs, settings: AgentAccess) -> Result<Valu
                     "usage": {"gemini": report.gemini, "claude_and_gpt": report.claude_and_gpt},
                 }));
             }
-            for mut account in saved.into_iter().filter(|account| account.linux_agy && allowed(&account.id)) {
+            for mut account in saved.into_iter().filter(|account| account.agy_cli && allowed(&account.id)) {
                 account.is_active = account.is_active && live_email.is_some() && account.email.as_deref() == live_email;
                 if account.is_active { active = Some(account.id.clone()); }
                 if requested(&account.id) {
@@ -733,7 +733,7 @@ fn provider_quota_options(args: QuotaArgs, settings: AgentAccess) -> Result<Valu
                 }
             }
         }
-        _ => bail!("Unsupported provider"),
+        Provider::Codex => bail!("Codex quota must use its own usage reader"),
     }
     let current_login_status = if active.is_some() { Some("captured") } else { current_login_status };
     Ok(json!({"provider":args.provider,"checked_at":Utc::now().to_rfc3339(),"active_account_id":active,"current_login_status":current_login_status,"current_login":current_login,"accounts":accounts,"policy":settings}))
@@ -985,6 +985,25 @@ mod tests {
         assert!(operation(&db, "../../auth.json").is_err());
     }
     #[test]
+    fn cli_providers_are_discoverable_and_share_the_switch_queue_on_desktop() {
+        let manifest = tools_list();
+        let tools = manifest["tools"].as_array().unwrap();
+        for provider in ["agy", "claude"] {
+            for name in ["get_quota_options", "switch_provider_account"] {
+                let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+                assert!(tool["inputSchema"]["properties"]["provider"]["enum"].as_array().unwrap()
+                    .iter().any(|p| p == provider));
+            }
+            let mut db = test_db();
+            allowed(&db);
+            let mut args = switch_args();
+            args["provider"] = json!(provider);
+            let queued = enqueue(&mut db, "switch_provider_account", &args).unwrap();
+            assert_eq!(enqueue(&mut db, "switch_provider_account", &args).unwrap(), queued);
+        }
+    }
+
+    #[test]
     fn new_agent_defaults_and_existing_provider_permissions_are_distinct() {
         let settings = AgentAccess::default();
         assert!(settings.enabled && settings.allow_switch && settings.allow_all_accounts);
@@ -1093,3 +1112,7 @@ mod tests {
         assert!(remaining_windows(&usage).is_err());
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../tests/fixtures/agy_parity.rs"]
+mod agy_parity;

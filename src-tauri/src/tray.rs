@@ -853,7 +853,7 @@ pub(crate) fn refresh_agy_usage<R: Runtime>(app: AppHandle<R>) {
 fn update_agy_usage<R: Runtime>(app: &AppHandle<R>, generation: u64) {
     let report = crate::auth::get_live_agy_usage().map_err(|_| ());
     let accounts = crate::auth::list_antigravity_accounts().unwrap_or_default()
-        .into_iter().filter(|account| account.linux_agy).collect();
+        .into_iter().filter(|account| account.agy_cli).collect();
     let Ok(mut cache) = AGY_USAGE.lock() else { return; };
     if cache.generation == generation {
         cache.report = Some(report);
@@ -904,7 +904,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[cfg(target_os = "linux")]
     fn agy_tray_quota_distinguishes_exhausted_and_unavailable_windows() {
         let group = AgyQuotaGroup {
             weekly: Some(crate::auth::antigravity_cli::AgyQuotaWindow {

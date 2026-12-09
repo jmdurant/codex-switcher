@@ -346,7 +346,7 @@ The collector stores quota percentages, reset times, observation times, and an
 account/session binding; it does not store prompts or transcripts. A project
 status-line override can prevent the user-level collector from running.
 
-On Linux, **Add Claude account** opens Claude Code's sign-in command in a terminal
+On Windows, macOS, and Linux, **Add Claude account** opens Claude Code's sign-in command in a terminal
 and captures the login when the command completes. Exit running Claude Code
 sessions before adding another login.
 
@@ -378,13 +378,13 @@ Keychain). macOS uses Security.framework directly, keeping tokens out of command
 arguments. macOS may ask you to allow access to the `gemini` / `antigravity`
 Keychain item when capturing or switching.
 
-On Linux, sign in to each Google account in `agy` and click **Capture agy**.
+On Windows, macOS, and Linux, sign in to each Google account in `agy` and click **Capture agy**.
 **Add agy account** opens the CLI in a terminal and saves the account when you
 exit after signing in. If the terminal opens an existing login, enter `/logout`
 first. The switcher saves the current login before starting.
 The **agy quota** card shows the current CLI login's email and 5-hour and weekly quota
 for Gemini models and for Claude and GPT models, with reset times when reported.
-The Linux system tray shows the same login and remaining quota, refreshed every
+The system tray shows the same login and remaining quota, refreshed every
 minute and after a switch. The **agy** and **Claude Code** submenus list captured
 accounts and open the account switch in the main window when you select an
 alternative.

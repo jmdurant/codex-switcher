@@ -26,9 +26,9 @@ https://developers.openai.com/codex/mcp
 
 | Tool | Behavior |
 | --- | --- |
-| `get_quota_options` | Reads allowed accounts and available quota. Optional `provider` is `codex` (default), `claude`, or `agy` (Linux). Optional `account_id` narrows the result. Codex also reports banked resets. |
+| `get_quota_options` | Reads allowed accounts and available quota. Optional `provider` is `codex` (default), `claude`, or `agy`. Optional `account_id` narrows the result. Codex also reports banked resets. |
 | `switch_and_resume` | Accepts `account_id`, `expected_active_account_id`, and a client-generated UUID `operation_id`. Queues a durable operation and returns its ID/state. |
-| `switch_provider_account` | Queues a Claude Code or Linux agy switch. Pass `provider`, `account_id`, `expected_active_account_id`, and a client-generated UUID `operation_id`. |
+| `switch_provider_account` | Queues a Claude Code or agy switch. Pass `provider`, `account_id`, `expected_active_account_id`, and a client-generated UUID `operation_id`. |
 | `get_operation_status` | Reads the journal using `operation_id`, including startup verification reported by the companion extension. |
 | `list_operations` | Lists the latest 30 operations so a reconnected agent can locate an earlier request. |
 | `use_reset` | Accepts `account_id`, `credit_id`, and a UUID `operation_id`; spends only that available Codex reset on the active account if policy and fresh quota allow it. |
