@@ -179,16 +179,30 @@ pub fn run_in_terminal(provider: &OsStr, receipt: &Path) -> Result<()> {
     result
 }
 
+fn show_instruction(text: &str) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::io::Write;
+        writeln!(
+            std::fs::OpenOptions::new().write(true).open("CONOUT$")?,
+            "{text}"
+        )?;
+    }
+    #[cfg(not(windows))]
+    println!("{text}");
+    Ok(())
+}
+
 fn sign_in_and_capture(provider: ProviderLogin) -> Result<()> {
     let previous = match provider {
         ProviderLogin::Claude => super::claude::prepare_interactive_login()?,
         ProviderLogin::Agy => {
             super::antigravity_cli::ensure_stopped()?;
             if super::antigravity_cli::has_credential()? {
-                println!("In agy, enter /logout, sign in to the other Google account, then exit agy to save it.");
+                show_instruction("In agy, enter /logout, sign in to the other Google account, then exit agy to save it.")?;
                 Some(super::capture_agy_account(String::new())?.id)
             } else {
-                println!("Sign in with Google and exit agy to save the account.");
+                show_instruction("Sign in with Google and exit agy to save the account.")?;
                 None
             }
         }
@@ -219,7 +233,7 @@ fn sign_in_and_capture(provider: ProviderLogin) -> Result<()> {
         && previous.is_some()
         && !super::antigravity_cli::has_credential()?
     {
-        println!("Sign in with Google, then exit agy to save the new account.");
+        show_instruction("Sign in with Google, then exit agy to save the new account.")?;
         command
             .status()
             .context("Could not reopen agy for sign-in")?;

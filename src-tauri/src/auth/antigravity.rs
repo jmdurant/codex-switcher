@@ -83,6 +83,9 @@ pub struct AntigravityAccountInfo {
     pub email: Option<String>,
     pub is_active: bool,
     pub agy_cli: bool,
+    // Existing MCP consumers may still read the original property.
+    #[serde(rename = "linux_agy")]
+    legacy_cli_indicator: bool,
     pub created_at: DateTime<Utc>,
     pub last_used_at: Option<DateTime<Utc>>,
 }
@@ -95,6 +98,7 @@ impl AntigravityAccountInfo {
             email: account.email.clone(),
             is_active: active_id == Some(account.id.as_str()),
             agy_cli: account.agy_cli,
+            legacy_cli_indicator: account.agy_cli,
             created_at: account.created_at,
             last_used_at: account.last_used_at,
         }
