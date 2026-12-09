@@ -27,6 +27,7 @@ reqwest = { version = "0.12", features = ["json"] }
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 dirs = "6"
+portable-pty = "0.9"
 tempfile = "3"
 tiny_http = "0.12"
 webbrowser = "1"
@@ -42,12 +43,15 @@ flate2 = "1"
 chacha20poly1305 = "0.10"
 pbkdf2 = "0.12"
 rusqlite = { version = "0.32", features = ["bundled"] }
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_Console"] }
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 plist = "1"
 security-framework = "3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+secret-service = { version = "5.2", features = ["rt-async-io-crypto-rust"] }
 
 [target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
 tauri-plugin-single-instance = "=2.4.4"

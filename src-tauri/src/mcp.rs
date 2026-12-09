@@ -26,6 +26,10 @@ const PROTOCOL: &str = "2025-11-25";
 pub struct AgentAccess {
     pub enabled: bool,
     pub allow_switch: bool,
+    #[serde(default)]
+    pub allow_claude_switch: bool,
+    #[serde(default)]
+    pub allow_agy_switch: bool,
     pub allow_interrupt: bool,
     pub allow_resets: bool,
     pub allow_all_accounts: bool,
@@ -36,8 +40,10 @@ pub struct AgentAccess {
 impl Default for AgentAccess {
     fn default() -> Self {
         Self {
-            enabled: false,
-            allow_switch: false,
+            enabled: true,
+            allow_switch: true,
+            allow_claude_switch: true,
+            allow_agy_switch: true,
             allow_interrupt: false,
             allow_resets: false,
             allow_all_accounts: true,
@@ -48,6 +54,14 @@ impl Default for AgentAccess {
     }
 }
 impl AgentAccess {
+    fn permit_provider(&self, provider: Provider) -> Result<()> {
+        match provider {
+            Provider::Codex => Ok(()),
+            Provider::Claude if self.allow_claude_switch => Ok(()),
+            Provider::Agy if self.allow_agy_switch => Ok(()),
+            _ => bail!("Agent access to this provider is disabled or unavailable"),
+        }
+    }
     fn permits(&self, id: &str) -> bool {
         self.allow_all_accounts || self.allowed_account_ids.iter().any(|v| v == id)
     }
@@ -142,7 +156,7 @@ pub fn get_agent_access() -> std::result::Result<Value, String> {
         let db = database()?;
         Ok(
             json!({"settings":access(&db)?, "command": std::env::current_exe()?,
-        "args":["--mcp"], "backend_alive":alive(&db), "reset_redemption_supported":true}),
+        "args":["--mcp"], "backend_alive":alive(&db), "reset_redemption_supported":true, "agy_supported":true}),
         )
     })()
     .map_err(|e| e.to_string())
@@ -207,6 +221,26 @@ struct ResetArgs {
 #[serde(deny_unknown_fields)]
 struct QuotaArgs {
     account_id: Option<String>,
+    #[serde(default)]
+    provider: Provider,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Provider {
+    #[default]
+    Codex,
+    Claude,
+    Agy,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderSwitchArgs {
+    provider: Provider,
+    account_id: String,
+    expected_active_account_id: String,
+    operation_id: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -225,6 +259,21 @@ fn authorize(settings: &AgentAccess, name: &str, args: &Value) -> Result<String>
                 bail!("Agent switching is disabled");
             }
             validate_id(&a.expected_active_account_id)?;
+            (a.account_id, a.operation_id)
+        }
+        "switch_provider_account" => {
+            let a: ProviderSwitchArgs = serde_json::from_value(args.clone())?;
+            if a.provider == Provider::Codex {
+                bail!("Use switch_and_resume for Codex");
+            }
+            settings.permit_provider(a.provider)?;
+            if !settings.allow_switch {
+                bail!("Agent switching is disabled");
+            }
+            validate_id(&a.expected_active_account_id)?;
+            if !settings.permits(&a.expected_active_account_id) {
+                bail!("Current account is not allowed by agent settings");
+            }
             (a.account_id, a.operation_id)
         }
         "use_reset" => {
@@ -288,9 +337,11 @@ pub fn tools_list() -> Value {
         "name":name,"description":description,"inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false},
         "annotations":{"readOnlyHint":read,"destructiveHint":!read,"idempotentHint":true,"openWorldHint":true}})
     };
+    let providers = vec!["codex", "claude", "agy"];
     json!({"tools":[
-        tool("get_quota_options", "Read allowed accounts, live quota, natural reset times and banked resets. Credentials are never returned. Optional account_id narrows the request.", json!({"account_id":uuid}), vec![],true),
+        tool("get_quota_options", "Read captured accounts and available quota for a provider. Defaults to Codex, which also reports banked resets. Claude provides recent status-line reports. Claude and agy also report the signed-in account and its available quota in current_login, even before capture when all accounts are allowed. Credentials are never returned.", json!({"account_id":uuid,"provider":{"type":"string","enum":providers}}), vec![],true),
         tool("switch_and_resume", "Queue an account switch in the running app. Save work first. May stop ALL local Codex sessions sharing auth; supported IDE terminals are captured and resume is requested. The app continues if this MCP connection dies. Supply a fresh UUID operation_id and reuse it for retries. expected_active_account_id prevents stale decisions. Check get_operation_status after reconnecting; resume requested is not verified continuation.", json!({"account_id":uuid,"expected_active_account_id":uuid,"operation_id":uuid}),vec!["account_id","expected_active_account_id","operation_id"],false),
+        tool("switch_provider_account", "Queue a Claude Code or agy login switch. Use IDs from get_quota_options for that provider and supply a UUID operation_id. The selected login must still be live, the target needs verified quota, and running provider sessions block switching. Check get_operation_status afterward, then start the CLI with the selected login.", json!({"provider":{"type":"string","enum":providers.iter().filter(|p| **p != "codex").collect::<Vec<_>>()},"account_id":uuid,"expected_active_account_id":uuid,"operation_id":uuid}),vec!["provider","account_id","expected_active_account_id","operation_id"],false),
         tool("get_operation_status", "Read a durable operation outcome using the SAME operation_id. Uncertain/interrupted outcomes need inspection, never a new spend request. Completed switching reports separately whether resume was verified.",json!({"operation_id":uuid}),vec!["operation_id"],true),
         tool("list_operations", "List recent durable operations, including requests made before the caller disconnected.",json!({}),vec![],true),
         tool("use_reset", "Spend one specific available banked reset on the active account, only if enabled in app settings and quota meets the configured threshold. Read quota options first. May forfeit remaining quota and change reset times. Supply a UUID operation_id, reused as the redemption idempotency key; never retry an uncertain result with a new ID. Does not restart sessions.",json!({"account_id":uuid,"credit_id":{"type":"string","minLength":1,"maxLength":256},"operation_id":uuid}),vec!["account_id","credit_id","operation_id"],false)
@@ -549,6 +600,13 @@ async fn worker(app: tauri::AppHandle) -> Result<()> {
                     );
                 }
                 let _ = app.emit("accounts-changed", ());
+                if name == "switch_provider_account" {
+                    match serde_json::from_str::<ProviderSwitchArgs>(&args).map(|request| request.provider) {
+                        Ok(Provider::Claude) => crate::tray::refresh_claude_usage(app.clone()),
+                        Ok(Provider::Agy) => crate::tray::refresh_agy_usage(app.clone()),
+                        _ => {},
+                    }
+                }
                 let _ = app.emit("agent-operation-completed", json!({"operation_id":id}));
             });
         }
@@ -567,12 +625,16 @@ async fn quota_options(args: Value) -> Result<Value> {
         validate_id(id)?;
     }
     let settings = enabled(&database()?)?;
+    settings.permit_provider(args.provider)?;
     if args
         .account_id
         .as_ref()
         .is_some_and(|id| !settings.permits(id))
     {
         bail!("Account is not allowed");
+    }
+    if args.provider != Provider::Codex {
+        return tokio::task::spawn_blocking(move || provider_quota_options(args, settings)).await?;
     }
     let store = auth::load_accounts()?;
     let active = store.active_account_id.clone();
@@ -599,6 +661,82 @@ async fn quota_options(args: Value) -> Result<Value> {
     Ok(
         json!({"checked_at":Utc::now().to_rfc3339(),"active_account_id":active,"accounts":rows,"policy":settings}),
     )
+}
+
+fn permits_current_login(args: &QuotaArgs, settings: &AgentAccess, captured_id: Option<&str>) -> bool {
+    match captured_id {
+        Some(id) => settings.permits(id) && args.account_id.as_deref().is_none_or(|target| target == id),
+        None => settings.allow_all_accounts && args.account_id.is_none(),
+    }
+}
+
+fn provider_quota_options(args: QuotaArgs, settings: AgentAccess) -> Result<Value> {
+    let allowed = |id: &str| settings.permits(id);
+    let requested = |id: &str| args.account_id.as_deref().is_none_or(|target| target == id);
+    let mut active = None;
+    let mut accounts = Vec::new();
+    let mut current_login_status = None;
+    let mut current_login = None;
+    match args.provider {
+        Provider::Claude => {
+            let view = auth::claude::state()?;
+            let captured_id = view.accounts.iter().find(|account| account.matches_login)
+                .map(|account| account.id.as_str());
+            if settings.allow_all_accounts && view.has_subscription_login {
+                current_login_status = Some(if captured_id.is_some() {
+                    "captured"
+                } else {
+                    "signed_in_not_captured"
+                });
+            }
+            if view.has_subscription_login && permits_current_login(&args, &settings, captured_id) {
+                current_login = Some(json!({
+                    "email": view.current_email, "captured_account_id": captured_id, "usage": view.usage,
+                }));
+            }
+            for account in view.accounts.into_iter().filter(|account| allowed(&account.id)) {
+                if account.matches_login && account.is_selected { active = Some(account.id.clone()); }
+                if requested(&account.id) {
+                    let usage = auth::claude::agent_quota(&account.id)?;
+                    accounts.push(json!({"account":account,"usage":usage}));
+                }
+            }
+        }
+        Provider::Agy => {
+            let saved = auth::list_antigravity_accounts()?;
+            let usage = if settings.allow_all_accounts || saved.iter().any(|account| account.linux_agy && account.is_active && allowed(&account.id)) {
+                auth::get_live_agy_usage().ok()
+            } else { None };
+            let live_email = usage.as_ref().and_then(|report| report.email.as_deref());
+            let captured_id = live_email.and_then(|email| saved.iter().find(|account| {
+                account.linux_agy && account.email.as_deref() == Some(email)
+            })).map(|account| account.id.as_str());
+            if settings.allow_all_accounts && usage.is_some() {
+                current_login_status = if captured_id.is_some() {
+                    Some("captured")
+                } else if live_email.is_some() || !saved.iter().any(|account| account.linux_agy) {
+                    Some("signed_in_not_captured")
+                } else { None };
+            }
+            if let Some(report) = usage.as_ref().filter(|_| permits_current_login(&args, &settings, captured_id)) {
+                current_login = Some(json!({
+                    "email": live_email, "captured_account_id": captured_id,
+                    "usage": {"gemini": report.gemini, "claude_and_gpt": report.claude_and_gpt},
+                }));
+            }
+            for mut account in saved.into_iter().filter(|account| account.linux_agy && allowed(&account.id)) {
+                account.is_active = account.is_active && live_email.is_some() && account.email.as_deref() == live_email;
+                if account.is_active { active = Some(account.id.clone()); }
+                if requested(&account.id) {
+                    let report = if account.is_active { usage.as_ref() } else { None };
+                    accounts.push(json!({"account":account,"usage":report}));
+                }
+            }
+        }
+        _ => bail!("Unsupported provider"),
+    }
+    let current_login_status = if active.is_some() { Some("captured") } else { current_login_status };
+    Ok(json!({"provider":args.provider,"checked_at":Utc::now().to_rfc3339(),"active_account_id":active,"current_login_status":current_login_status,"current_login":current_login,"accounts":accounts,"policy":settings}))
 }
 fn remaining_windows(usage: &UsageInfo) -> Result<Vec<f64>> {
     if usage.error.is_some() {
@@ -670,6 +808,18 @@ async fn execute_operation(id: &str, name: &str, body: &str) -> Result<Value> {
             .await
             .map_err(anyhow::Error::msg)?;
             Ok(serde_json::to_value(outcome)?)
+        }
+        "switch_provider_account" => {
+            let request: ProviderSwitchArgs = serde_json::from_value(args.clone())?;
+            tokio::task::spawn_blocking(move || -> Result<Value> {
+                let recheck = || authorize(&enabled(&database()?)?, "switch_provider_account", &args).map(|_| ());
+                match request.provider {
+                    Provider::Claude => auth::claude::agent_switch(&request.account_id, &request.expected_active_account_id, recheck)?,
+                    Provider::Agy => auth::agent_switch_agy(&request.account_id, &request.expected_active_account_id, recheck)?,
+                    _ => bail!("Unsupported provider"),
+                }
+                Ok(json!({"provider":request.provider,"account_id":request.account_id,"switched":true,"activation_verified":true,"resume_requested_sessions":0}))
+            }).await?
         }
         "use_reset" => {
             let a: ResetArgs = serde_json::from_value(args)?;
@@ -783,7 +933,9 @@ mod tests {
     #[test]
     fn permissions_are_enforced_before_queue_and_can_be_revoked() {
         let mut db = test_db();
+        db.execute("INSERT INTO settings(id,body) VALUES(1,'{\"enabled\":false}')", []).unwrap();
         assert!(enqueue(&mut db, "switch_and_resume", &switch_args()).is_err());
+        db.execute("DELETE FROM settings", []).unwrap();
         let mut settings = allowed(&db);
         let args = switch_args();
         assert!(authorize(&settings, "switch_and_resume", &args).is_ok());
@@ -833,6 +985,45 @@ mod tests {
         assert!(operation(&db, "../../auth.json").is_err());
     }
     #[test]
+    fn new_agent_defaults_and_existing_provider_permissions_are_distinct() {
+        let settings = AgentAccess::default();
+        assert!(settings.enabled && settings.allow_switch && settings.allow_all_accounts);
+        assert!(settings.allow_claude_switch && !settings.allow_interrupt && !settings.allow_resets);
+        let legacy: AgentAccess = serde_json::from_value(json!({"enabled":true,"allow_switch":true})).unwrap();
+        assert!(!legacy.allow_claude_switch && !legacy.allow_agy_switch);
+
+        let mut args = switch_args();
+        args["provider"] = json!("claude");
+        assert!(authorize(&settings, "switch_provider_account", &args).is_ok());
+        assert!(authorize(&legacy, "switch_provider_account", &args).is_err());
+        let restricted = AgentAccess {
+            allow_all_accounts: false,
+            allowed_account_ids: vec![args["account_id"].as_str().unwrap().into()],
+            ..settings
+        };
+        assert!(authorize(&restricted, "switch_provider_account", &args).is_err());
+        args["force"] = json!(true);
+        assert!(authorize(&AgentAccess::default(), "switch_provider_account", &args).is_err());
+    }
+    #[test]
+    fn live_login_details_respect_account_scope_and_requested_id() {
+        let all = AgentAccess::default();
+        let restricted = AgentAccess {
+            allow_all_accounts: false,
+            allowed_account_ids: vec!["allowed".into()],
+            ..all.clone()
+        };
+        let mut args = QuotaArgs { provider: Provider::Claude, account_id: None };
+        assert!(permits_current_login(&args, &all, None));
+        assert!(!permits_current_login(&args, &restricted, None));
+        assert!(!permits_current_login(&args, &restricted, Some("other")));
+        assert!(permits_current_login(&args, &restricted, Some("allowed")));
+        args.account_id = Some("other".into());
+        assert!(!permits_current_login(&args, &all, None));
+        assert!(!permits_current_login(&args, &all, Some("allowed")));
+    }
+
+    #[test]
     fn mcp_lifecycle_and_tool_schemas_do_not_expose_raw_backend_dispatch() {
         let mut initialized = false;
         let call = |id, method: &str, params: Value| json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
@@ -853,7 +1044,7 @@ mod tests {
         )
         .is_none());
         let list = handle_rpc(call(3, "tools/list", json!({})), &mut initialized).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 6);
         assert_eq!(
             handle_rpc(
                 call(

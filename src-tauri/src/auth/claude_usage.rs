@@ -49,6 +49,10 @@ fn tracker_path(paths: &ClaudePaths) -> PathBuf {
     paths.data.join("statusline.json")
 }
 
+fn usage_path(data: &Path, identity: &str) -> PathBuf {
+    data.join("usage").join(format!("{}.json", hash(identity)))
+}
+
 pub(crate) fn enabled(paths: &ClaudePaths) -> Result<bool> {
     let path = tracker_path(paths);
     if !path.try_exists()? {
@@ -232,7 +236,7 @@ fn collect(data: &Path, metadata: &Path, input: &Value, now: i64) -> Result<()> 
         return Ok(());
     }
     write_json(
-        &data.join("usage.json"),
+        &usage_path(data, &current),
         &UsageRecord {
             identity: current,
             usage,
@@ -244,12 +248,18 @@ pub(crate) fn read_usage(
     paths: &ClaudePaths,
     current: Option<&str>,
 ) -> Result<Option<ClaudeUsage>> {
-    let path = paths.data.join("usage.json");
-    if current.is_none() || !path.try_exists()? {
+    let Some(current) = current else {
         return Ok(None);
+    };
+    let mut path = usage_path(&paths.data, current);
+    if !path.try_exists()? {
+        path = paths.data.join("usage.json");
+        if !path.try_exists()? {
+            return Ok(None);
+        }
     }
     let mut record: UsageRecord = serde_json::from_value(read_json(&path)?)?;
-    if Some(record.identity.as_str()) != current {
+    if record.identity != current {
         return Ok(None);
     }
     let now = Utc::now().timestamp();
@@ -260,6 +270,18 @@ pub(crate) fn read_usage(
         return Ok(None);
     }
     Ok(Some(record.usage))
+}
+
+impl ClaudeUsage {
+    pub(super) fn exhausted(&self) -> bool {
+        !self.stale && [self.five_hour.as_ref(), self.seven_day.as_ref()]
+            .into_iter().flatten().any(|window| window.used_percent == 100.0)
+    }
+
+    pub(super) fn headroom(&self) -> Option<f64> {
+        let remaining = 100.0 - self.five_hour.as_ref()?.used_percent.max(self.seven_day.as_ref()?.used_percent);
+        (!self.stale && remaining.is_finite() && remaining > 0.0 && remaining <= 100.0).then_some(remaining)
+    }
 }
 
 /// Executed by Claude, before the desktop app starts. No model requests or
@@ -395,7 +417,8 @@ mod tests {
         .unwrap();
         let input = json!({"session_id":"session", "transcript_path":"private", "secret":"not persisted", "rate_limits":{"five_hour":{"used_percentage":25,"resets_at":200}}});
         collect(dir.path(), &metadata, &input, 100).unwrap();
-        let first = fs::read_to_string(dir.path().join("usage.json")).unwrap();
+        let first_path = usage_path(dir.path(), "a:org");
+        let first = fs::read_to_string(&first_path).unwrap();
         assert!(
             !first.contains("private") && !first.contains("secret") && !first.contains("session")
         );
@@ -405,10 +428,26 @@ mod tests {
         )
         .unwrap();
         collect(dir.path(), &metadata, &input, 101).unwrap();
-        assert_eq!(
-            first,
-            fs::read_to_string(dir.path().join("usage.json")).unwrap()
-        );
+        assert!(!usage_path(dir.path(), "b:org").exists());
+        let next_session = json!({"session_id":"other", "rate_limits":{"seven_day":{"used_percentage":10,"resets_at":200}}});
+        collect(dir.path(), &metadata, &next_session, 101).unwrap();
+        assert!(usage_path(dir.path(), "b:org").exists());
+        assert_eq!(first, fs::read_to_string(first_path).unwrap());
+    }
+
+    #[test]
+    fn automatic_switch_requires_recent_exhaustion_and_alternative_headroom() {
+        let window = |used_percent| Some(ClaudeWindow { used_percent, resets_at: 200 });
+        let mut usage = ClaudeUsage { observed_at: 100, stale: false, five_hour: window(100.0), seven_day: None };
+        assert!(usage.exhausted());
+        assert_eq!(usage.headroom(), None);
+        usage.stale = true;
+        assert!(!usage.exhausted());
+        usage.stale = false;
+        usage.five_hour = window(25.0);
+        assert_eq!(usage.headroom(), None);
+        usage.seven_day = window(60.0);
+        assert_eq!(usage.headroom(), Some(40.0));
     }
 
     #[test]

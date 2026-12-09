@@ -165,6 +165,7 @@ pub struct ClaudeAccountInfo {
 #[derive(Serialize)]
 pub struct ClaudeState {
     pub accounts: Vec<ClaudeAccountInfo>,
+    pub has_subscription_login: bool,
     pub current_email: Option<String>,
     pub config_directory: String,
     pub warning: Option<String>,
@@ -477,6 +478,7 @@ pub fn state() -> Result<ClaudeState> {
     let usage = super::claude_usage::read_usage(&paths, current_identity.as_deref())?;
     Ok(ClaudeState {
         accounts,
+        has_subscription_login: live.as_ref().is_some_and(|login| login.validate().is_ok()),
         current_email: live.and_then(|v| {
             v.account
                 .get("emailAddress")
@@ -550,6 +552,26 @@ pub fn capture(name: String) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn prepare_interactive_login() -> Result<Option<String>> {
+    let paths = ClaudePaths::current()?;
+    ensure_stopped()?;
+    if let Some(warning) = override_warning(&paths)? {
+        anyhow::bail!(warning);
+    }
+    let (_, live) = read_login(&paths)?;
+    if live.validate().is_ok() {
+        return capture_interactive_login().map(Some);
+    }
+    anyhow::ensure!(live.oauth.is_null(), "The current Claude login is incomplete. Verify it in Claude Code before adding another account.");
+    Ok(None)
+}
+
+pub(super) fn capture_interactive_login() -> Result<String> {
+    capture(String::new())?;
+    let store = load_store(&ClaudePaths::current()?)?;
+    store.selected.context("The new Claude login was not selected")
+}
+
 pub fn switch(account_id: &str) -> Result<()> {
     let paths = ClaudePaths::current()?;
     let _guard = paths.lock()?;
@@ -559,16 +581,112 @@ pub fn switch(account_id: &str) -> Result<()> {
     ensure_stopped()?;
     let mut store = load_store(&paths)?;
     recover(&paths, &store)?;
-    switch_with(&paths, &mut store, account_id, save_store)
+    switch_with(&paths, &mut store, account_id, None, save_store)
+}
+
+pub(crate) fn agent_quota(account_id: &str) -> Result<Option<super::claude_usage::ClaudeUsage>> {
+    let paths = ClaudePaths::current()?;
+    let _guard = paths.lock()?;
+    let store = load_store(&paths)?;
+    let identity = store.accounts.iter().find(|account| account.id == account_id)
+        .and_then(|account| account.login.identity());
+    super::claude_usage::read_usage(&paths, identity.as_deref())
+}
+
+pub(crate) fn agent_switch(account_id: &str, expected: &str, recheck: impl FnOnce() -> Result<()>) -> Result<()> {
+    let paths = ClaudePaths::current()?;
+    let _guard = paths.lock()?;
+    if let Some(warning) = override_warning(&paths)? {
+        anyhow::bail!(warning);
+    }
+    ensure_stopped()?;
+    let mut store = load_store(&paths)?;
+    recover(&paths, &store)?;
+    agent_switch_at(&paths, &mut store, account_id, expected, recheck)
+}
+
+fn agent_switch_at(paths: &ClaudePaths, store: &mut Store, account_id: &str, expected: &str, recheck: impl FnOnce() -> Result<()>) -> Result<()> {
+    anyhow::ensure!(account_id != expected, "Claude target is already selected");
+    let live = read_login(paths)?.1;
+    live.validate()?;
+    let identity = live.identity().context("Claude login could not be verified")?;
+    anyhow::ensure!(store.selected.as_deref() == Some(expected) && store.accounts.iter().any(|account| {
+        account.id == expected && account.login.identity().as_deref() == Some(&identity)
+    }), "The active Claude login changed; refresh quota options");
+    let target = store.accounts.iter().find(|account| account.id == account_id).context("Saved Claude account not found")?;
+    let target_identity = target.login.identity().context("Saved Claude identity is missing")?;
+    anyhow::ensure!(super::claude_usage::read_usage(paths, Some(&target_identity))?.and_then(|usage| usage.headroom()).is_some(),
+        "The target Claude account needs a recent report with quota remaining in both windows");
+    recheck()?;
+    switch_with(paths, store, account_id, Some(&identity), save_store).map_err(|error| {
+        if error.to_string().contains("Recovery pending") { anyhow::anyhow!("UNCERTAIN: {error}") } else { error }
+    })
+}
+
+pub fn auto_switch() -> Result<super::ProviderSwitchOutcome> {
+    let paths = ClaudePaths::current()?;
+    let _guard = paths.lock()?;
+    if let Some(warning) = override_warning(&paths)? {
+        return Ok(super::ProviderSwitchOutcome::Waiting(warning));
+    }
+    if !super::claude_usage::enabled(&paths)? {
+        return Ok(super::ProviderSwitchOutcome::Waiting("Enable Claude usage tracking to use auto-switch.".into()));
+    }
+    auto_switch_at(&paths, ensure_stopped)
+}
+
+fn auto_switch_at(paths: &ClaudePaths, ensure_idle: impl FnOnce() -> Result<()>) -> Result<super::ProviderSwitchOutcome> {
+    use super::claude_usage;
+
+    let mut store = load_store(paths)?;
+    let live = read_login(paths)?.1;
+    if live.validate().is_err() {
+        return Ok(super::ProviderSwitchOutcome::Waiting("Capture the current Claude login before auto-switching.".into()));
+    }
+    let current = store.accounts.iter().find(|account| {
+        store.selected.as_deref() == Some(&account.id) && account.login.identity() == live.identity()
+    });
+    let Some(current_identity) = current.and_then(|account| account.login.identity()) else {
+        return Ok(super::ProviderSwitchOutcome::Waiting("Capture the current Claude login before auto-switching.".into()));
+    };
+    if !claude_usage::read_usage(paths, Some(&current_identity))?.is_some_and(|usage| usage.exhausted()) {
+        return Ok(super::ProviderSwitchOutcome::Waiting("Waiting for Claude to report an exhausted quota window.".into()));
+    }
+    let mut best = None;
+    let now = Utc::now().timestamp_millis();
+    for account in &store.accounts {
+        let Some(identity) = account.login.identity().filter(|identity| identity != &current_identity) else {
+            continue;
+        };
+        if account.login.validate().is_err() || needs_login(&account.login, now) {
+            continue;
+        }
+        if let Some(score) = claude_usage::read_usage(paths, Some(&identity))?.and_then(|usage| usage.headroom()) {
+            if best.as_ref().is_none_or(|(_, best_score)| score > *best_score) {
+                best = Some((account.id.clone(), score));
+            }
+        }
+    }
+    let Some((target, _)) = best else {
+        return Ok(super::ProviderSwitchOutcome::Waiting("No other Claude account has recent headroom in both quota windows.".into()));
+    };
+    ensure_idle()?;
+    recover(paths, &store)?;
+    switch_with(paths, &mut store, &target, Some(&current_identity), save_store)?;
+    Ok(super::ProviderSwitchOutcome::Switched("Switched Claude accounts. Start Claude Code to use the selected login.".into()))
 }
 
 fn switch_with(
     paths: &ClaudePaths,
     store: &mut Store,
     account_id: &str,
+    expected_identity: Option<&str>,
     commit: impl FnOnce(&ClaudePaths, &Store) -> Result<()>,
 ) -> Result<()> {
     let (backend, before) = read_login(paths)?;
+    if let Some(identity) = expected_identity {
+        anyhow::ensure!(before.identity().as_deref() == Some(identity), "The current Claude login changed during the quota check");
+    }
     // Preserve refreshed credentials by actual identity, even after an external login.
     if before.validate().is_ok() {
         if let Some(account) = store
@@ -856,7 +974,7 @@ mod tests {
             &refreshed.oauth,
         )
         .unwrap();
-        switch_with(&paths, &mut store, "b", save_store).unwrap();
+        switch_with(&paths, &mut store, "b", None, save_store).unwrap();
         assert!(read_login(&paths).unwrap().1 == login("b", "b"));
         let persisted = load_store(&paths).unwrap();
         assert_eq!(persisted.selected.as_deref(), Some("b"));
@@ -874,9 +992,50 @@ mod tests {
     }
 
     #[test]
+    fn automatic_claude_switch_waits_for_headroom_and_an_idle_cli() {
+        let (_dir, paths, _) = fixture();
+        let now = Utc::now().timestamp();
+        let write_usage = |id, observed, used| {
+            let file = paths.data.join("usage").join(format!("{}.json", hash(id)));
+            write_json(&file, &json!({"identity": id, "usage": {
+                "observed_at": observed, "stale": false,
+                "five_hour": {"used_percent": used, "resets_at": now + 900},
+                "seven_day": {"used_percent": 10, "resets_at": now + 900}
+            }})).unwrap();
+        };
+        write_usage("a:org", now, 100);
+        write_usage("b:org", now - 301, 20);
+        assert!(auto_switch_at(&paths, || panic!("stale alternative was selected")).is_ok());
+        assert_eq!(load_store(&paths).unwrap().selected.as_deref(), Some("a"));
+        write_usage("b:org", now, 20);
+        assert!(auto_switch_at(&paths, || anyhow::bail!("Claude is still running")).is_err());
+        assert_eq!(load_store(&paths).unwrap().selected.as_deref(), Some("a"));
+        auto_switch_at(&paths, || Ok(())).unwrap();
+        assert_eq!(load_store(&paths).unwrap().selected.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn agent_switch_checks_active_login_recent_quota_and_permission_again() {
+        let (_dir, paths, mut store) = fixture();
+        assert!(agent_switch_at(&paths, &mut store, "b", "a", || Ok(())).is_err());
+        let now = Utc::now().timestamp();
+        let usage = paths.data.join("usage").join(format!("{}.json", hash("b:org")));
+        write_json(&usage, &json!({"identity":"b:org","usage": {
+            "observed_at":now,"stale":false,
+            "five_hour":{"used_percent":40,"resets_at":now+900},
+            "seven_day":{"used_percent":30,"resets_at":now+900}
+        }})).unwrap();
+        assert!(agent_switch_at(&paths, &mut store, "b", "other", || Ok(())).is_err());
+        assert!(agent_switch_at(&paths, &mut store, "b", "a", || anyhow::bail!("revoked")).is_err());
+        assert_eq!(load_store(&paths).unwrap().selected.as_deref(), Some("a"));
+        agent_switch_at(&paths, &mut store, "b", "a", || Ok(())).unwrap();
+        assert_eq!(load_store(&paths).unwrap().selected.as_deref(), Some("b"));
+    }
+
+    #[test]
     fn claude_commit_failure_restores_previous_login() {
         let (_dir, paths, mut store) = fixture();
-        let result = switch_with(&paths, &mut store, "b", |_, _| {
+        let result = switch_with(&paths, &mut store, "b", None, |_, _| {
             anyhow::bail!("simulated full disk")
         });
         assert!(result
@@ -941,7 +1100,7 @@ mod tests {
     fn claude_switch_refuses_to_lose_an_uncaptured_login() {
         let (_dir, paths, mut store) = fixture();
         store.accounts.remove(0);
-        assert!(switch_with(&paths, &mut store, "b", save_store).is_err());
+        assert!(switch_with(&paths, &mut store, "b", None, save_store).is_err());
         assert!(read_login(&paths).unwrap().1 == login("a", "a"));
     }
 

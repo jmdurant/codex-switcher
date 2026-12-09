@@ -1,6 +1,7 @@
 import * as path from "node:path";
 
-export type ResumeTool = "codex" | "agy";
+export type ResumeTool = "codex" | "agy" | "claude";
+export const RESUME_TOOLS: readonly ResumeTool[] = ["codex", "agy", "claude"];
 
 export interface ResumeInvocation {
   executable: string;
@@ -39,8 +40,10 @@ function literalTokens(commandLine: string): string[] {
 }
 
 export function launchFromCommand(commandLine: string): ResumeLaunch | undefined {
-  if (classifyCommand(commandLine) !== "codex") return undefined;
-  return launchFromArgs(literalTokens(commandLine));
+  const tool = classifyCommand(commandLine);
+  if (!tool) return undefined;
+  const tokens = literalTokens(commandLine);
+  return tool === "codex" ? launchFromArgs(tokens) : providerLaunch(tokens, tool);
 }
 
 export function launchFromArgs(tokens: readonly string[]): ResumeLaunch {
@@ -72,12 +75,12 @@ export function launchFromArgs(tokens: readonly string[]): ResumeLaunch {
   return { args, executable: tokens[0] };
 }
 
-function checkedLaunchArgs(launch: ResumeLaunch): string[] {
-  if (!Array.isArray(launch.args) || launch.args.length > 128) throw new Error("Invalid saved Codex launch options.");
+function checkedLaunchArgs(launch: ResumeLaunch, options = VALUE_OPTIONS, flags = FLAG_OPTIONS): string[] {
+  if (!Array.isArray(launch.args) || launch.args.length > 128) throw new Error("Invalid saved launch options.");
   for (let i = 0; i < launch.args.length; i++) {
     const flag = launch.args[i];
-    if (FLAG_OPTIONS.has(flag)) continue;
-    if (!VALUE_OPTIONS.has(flag) || typeof launch.args[++i] !== "string" || /[\r\n\0]/.test(launch.args[i])) throw new Error("Invalid saved Codex launch options.");
+    if (flags.has(flag)) continue;
+    if (!options.has(flag) || typeof launch.args[++i] !== "string" || /[\r\n\0]/.test(launch.args[i])) throw new Error("Invalid saved launch options.");
   }
   return [...launch.args];
 }
@@ -92,16 +95,19 @@ export function classifyCommand(commandLine: string): ResumeTool | undefined {
   const trimmed = commandLine.trim().replace(/^&\s+/, "");
   const firstToken = trimmed.match(/^(?:"[^"]+"|'[^']+'|\S+)/)?.[0];
   if (!firstToken) return undefined;
+  return toolFromExecutable(firstToken.replace(/^['"]|['"]$/g, ""));
+}
+
+function toolFromExecutable(filename: string): ResumeTool | undefined {
   // Commands may use either path convention regardless of the extension host.
-  const executable = path.win32
-    .basename(firstToken.replace(/^['"]|['"]$/g, ""))
-    .toLowerCase();
+  const executable = path.win32.basename(filename).toLowerCase();
   if (["codex", "codex.exe", "codex.cmd", "codex.ps1"].includes(executable)) {
     return "codex";
   }
   if (["agy", "agy.exe", "agy.cmd", "agy.ps1"].includes(executable)) {
     return "agy";
   }
+  if (/^claude(?:\.exe|\.cmd|\.ps1)?$/.test(executable)) return "claude";
   return undefined;
 }
 
@@ -122,7 +128,20 @@ function commandTokens(commandLine: string): string[] {
   return positional;
 }
 export function sessionIdFromCommand(commandLine: string): string | undefined {
-  if (classifyCommand(commandLine) !== "codex") return undefined;
+  const tool = classifyCommand(commandLine);
+  if (tool === "agy" || tool === "claude") {
+    let tokens: string[];
+    try { tokens = literalTokens(commandLine); } catch { return undefined; }
+    const options = tool === "agy" ? ["--conversation"] : ["--resume", "-r", "--session-id"];
+    for (let index = 1; index < tokens.length; index++) {
+      const [option, inline] = tokens[index].split("=", 2);
+      if (option === "--") break;
+      const id = inline ?? tokens[index + 1];
+      if (options.includes(option) && id && UUID.test(id)) return id.toLowerCase();
+    }
+    return undefined;
+  }
+  if (tool !== "codex") return undefined;
   const tokens = commandTokens(commandLine);
   if (tokens.some(token => token === "--remote" || token.startsWith("--remote="))) return undefined;
   if (tokens[1] !== "resume") return undefined;
@@ -165,19 +184,41 @@ export function yoloFromCommand(commandLine: string): boolean | undefined {
 }
 
 export function resumeInvocation(tool: ResumeTool, sessionId?: string, yolo?: boolean, launch?: ResumeLaunch): ResumeInvocation {
-  if (sessionId !== undefined && !UUID.test(sessionId)) throw new Error("Invalid Codex session ID.");
-  const executable = launch?.executable ?? "codex";
-  if (tool === "codex" && (!/^(codex|codex\.exe|codex\.cmd|codex\.ps1)$/i.test(path.win32.basename(executable)) || /[\r\n\0]/.test(executable))) throw new Error("Invalid saved Codex executable.");
+  if (sessionId !== undefined && !UUID.test(sessionId)) throw new Error("Invalid session ID.");
+  const executable = launch?.executable ?? tool;
+  if (toolFromExecutable(executable) !== tool || /[\r\n\0]/.test(executable)) throw new Error("Invalid saved executable.");
+  if (tool !== "codex") {
+    const args = sessionId ? [tool === "agy" ? "--conversation" : "--resume", sessionId] : ["--continue"];
+    if (launch) args.push(...checkedLaunchArgs(launch, providerOptions[tool], providerFlags[tool]));
+    return { executable, args, commandLine: `${executable} ${args.join(" ")}` };
+  }
   const args = ["resume", sessionId ?? "--last", ...(launch ? checkedLaunchArgs(launch) : yolo === true ? ["--yolo"] : [])];
-  return tool === "codex"
-    ? {
-        executable,
-        args,
-        commandLine: `${executable} ${args.join(" ")}`,
-      }
-    : {
-        executable: "agy",
-        args: ["--continue"],
-        commandLine: "agy --continue",
-      };
+  return { executable, args, commandLine: `${executable} ${args.join(" ")}` };
+}
+
+const providerOptions = {
+  claude: new Set(["--model", "--effort", "--permission-mode"]),
+  agy: new Set(["--model", "--effort", "--mode"]),
+};
+const providerFlags = { claude: new Set<string>(), agy: new Set(["--sandbox"]) };
+
+function providerLaunch(tokens: string[], tool: "claude" | "agy"): ResumeLaunch {
+  const idOptions = tool === "agy" ? ["--conversation"] : ["--resume", "-r", "--session-id"];
+  const args: string[] = [];
+  for (let index = 1; index < tokens.length; index++) {
+    const token = tokens[index];
+    const option = token.split("=")[0];
+    const inline = token.includes("=") ? token.slice(option.length + 1) : undefined;
+    if (["--continue", "-c"].includes(option) && inline === undefined) continue;
+    if (providerFlags[tool].has(token)) { args.push(token); continue; }
+    if (providerOptions[tool].has(option)) {
+      const value = inline ?? tokens[++index];
+      if (!value || value.startsWith("-")) throw new Error(`Invalid ${tool} option ${option}.`);
+      args.push(option, value);
+      continue;
+    }
+    if (idOptions.includes(option) && UUID.test(inline ?? tokens[++index] ?? "")) continue;
+    throw new Error(`Unsupported ${tool} launch option for automatic resume.`);
+  }
+  return { args, executable: tokens[0] };
 }

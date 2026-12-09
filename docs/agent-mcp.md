@@ -6,8 +6,9 @@ operation worker. The MCP process does not start another GUI or expose an HTTP p
 
 In **Settings → Quota & switching → Agent connection**, enable access and choose
 standing permissions for switching, interrupting captured IDE sessions, and spending
-banked resets. New installations default to disabled. Allowed accounts, a reset
-threshold, and an operation cooldown are enforced by the app, not by tool descriptions.
+banked resets. New settings enable agent access and account switching for all saved
+accounts. Interruption and reset spending are opt-in. Existing saved choices are
+preserved. The app enforces allowed accounts, the reset threshold and the cooldown.
 
 For Codex, copy the configuration shown in the settings panel into the user-level
 `config.toml`, or register the installed executable:
@@ -25,17 +26,25 @@ https://developers.openai.com/codex/mcp
 
 | Tool | Behavior |
 | --- | --- |
-| `get_quota_options` | Reads allowed ChatGPT accounts, live quota, reset times and available credits. Optionally takes `account_id`. Never returns credentials. |
+| `get_quota_options` | Reads allowed accounts and available quota. Optional `provider` is `codex` (default), `claude`, or `agy` (Linux). Optional `account_id` narrows the result. Codex also reports banked resets. |
 | `switch_and_resume` | Accepts `account_id`, `expected_active_account_id`, and a client-generated UUID `operation_id`. Queues a durable operation and returns its ID/state. |
+| `switch_provider_account` | Queues a Claude Code or Linux agy switch. Pass `provider`, `account_id`, `expected_active_account_id`, and a client-generated UUID `operation_id`. |
 | `get_operation_status` | Reads the journal using `operation_id`, including startup verification reported by the companion extension. |
 | `list_operations` | Lists the latest 30 operations so a reconnected agent can locate an earlier request. |
 | `use_reset` | Accepts `account_id`, `credit_id`, and a UUID `operation_id`; spends only that available Codex reset on the active account if policy and fresh quota allow it. |
 
 Use account IDs returned by `get_quota_options`, not email addresses. Save the
-operation UUID before calling either mutation. A retry with the same UUID and same
+operation UUID before calling a mutation. A retry with the same UUID and same
 arguments returns the original operation; changing arguments under that UUID fails.
 Only one agent mutation can be pending. Do not submit a new operation UUID to work
 around an `uncertain` or `interrupted` outcome.
+
+For Claude and agy, `accounts` lists captured logins. `current_login_status` can
+report `signed_in_not_captured` when the CLI is already signed in and its login
+has yet to be captured. `current_login` includes the current email and available
+quota. With an account allowlist, the live login must match an allowed capture.
+When an uncaptured login is visible, its `captured_account_id` is `null` and it
+can be monitored immediately. Capture it before using it in a switch request.
 
 The app stores its settings and journal in
 `~/.codex-switcher/agent-control/journal.sqlite`. It commits the operation before
@@ -46,6 +55,12 @@ This is a same-OS-user connection, not an isolation boundary against other progr
 running as that user. No bearer tokens are copied into the journal.
 
 ## Switching and continuation
+
+Claude Code and agy must exit before an agent can switch their login. Claude uses
+recent status-line quota for the target account. agy checks the target with its
+own CLI and restores the previous login if the target lacks verified quota. Start
+the provider after the operation completes. Agent-driven interruption and resume
+are available for Codex.
 
 Switching changes the shared local Codex login. The app validates the target's
 quota and credentials, captures supported IDE terminals, verifies that every

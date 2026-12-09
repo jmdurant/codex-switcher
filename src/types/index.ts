@@ -20,6 +20,7 @@ export interface AntigravityAccountInfo {
   name: string;
   email: string | null;
   is_active: boolean;
+  linux_agy: boolean;
   created_at: string;
   last_used_at: string | null;
 }
@@ -62,6 +63,22 @@ export interface AntigravityModelUsage {
   model_id: string;
   remaining_percent: number;
   reset_at: string | null;
+}
+
+export interface AgyQuotaWindow {
+  remaining_percent: number;
+  reset_at: string | null;
+}
+
+export interface AgyQuotaGroup {
+  weekly: AgyQuotaWindow | null;
+  five_hour: AgyQuotaWindow | null;
+}
+
+export interface AgyUsageInfo {
+  email: string | null;
+  gemini: AgyQuotaGroup | null;
+  claude_and_gpt: AgyQuotaGroup | null;
 }
 
 export interface AntigravityUsageInfo {

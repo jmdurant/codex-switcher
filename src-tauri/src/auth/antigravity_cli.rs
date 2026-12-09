@@ -1,0 +1,366 @@
+//! Antigravity CLI credentials and account identity.
+
+use std::io::{Read, Seek};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, ensure, Context, Result};
+use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+use serde_json::Value;
+
+#[derive(Clone, Copy)]
+enum AgyQuotaPool {
+    Gemini,
+    ClaudeAndGpt,
+}
+
+impl AgyQuotaPool {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Gemini => "Gemini Models",
+            Self::ClaudeAndGpt => "Claude and GPT models",
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+pub struct AgyQuotaWindow {
+    pub remaining_percent: u8,
+    pub reset_at: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+pub struct AgyQuotaGroup {
+    pub weekly: Option<AgyQuotaWindow>,
+    pub five_hour: Option<AgyQuotaWindow>,
+}
+
+#[derive(serde::Serialize)]
+pub struct AgyUsageInfo {
+    pub email: Option<String>,
+    pub gemini: Option<AgyQuotaGroup>,
+    pub claude_and_gpt: Option<AgyQuotaGroup>,
+}
+
+fn quota_windows(output: &Value, pool: AgyQuotaPool) -> Option<AgyQuotaGroup> {
+    if output.get("status")?.as_str()? != "SUCCESS" {
+        return None;
+    }
+    let mut weekly = None;
+    let mut five_hour = None;
+    for line in output.get("response")?.as_str()?.lines() {
+        let mut cells = line.split('\t');
+        if !cells.next()?.trim().eq_ignore_ascii_case(pool.label()) {
+            continue;
+        }
+        let window = match cells.next()?.trim() {
+            "Weekly Limit Remaining" => &mut weekly,
+            "Five Hour Limit Remaining" => &mut five_hour,
+            _ => continue,
+        };
+        let percent: u8 = cells.next()?.trim().strip_suffix('%')?.parse().ok()?;
+        let reset_at = cells.next().and_then(|cell| {
+            chrono::DateTime::parse_from_rfc3339(cell.trim())
+                .ok()
+                .map(|time| time.to_rfc3339())
+        });
+        if percent > 100
+            || window
+                .replace(AgyQuotaWindow {
+                    remaining_percent: percent,
+                    reset_at,
+                })
+                .is_some()
+        {
+            return None;
+        }
+    }
+    (weekly.is_some() || five_hour.is_some()).then_some(AgyQuotaGroup { weekly, five_hour })
+}
+
+fn quota_remaining(quota: &AgyQuotaGroup) -> Option<u8> {
+    Some(
+        quota
+            .weekly
+            .as_ref()?
+            .remaining_percent
+            .min(quota.five_hour.as_ref()?.remaining_percent),
+    )
+}
+
+pub(super) fn agy_path() -> Result<std::ffi::OsString> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let paths = std::env::split_paths(&path).filter(|entry| !entry.as_os_str().is_empty());
+    let local = dirs::home_dir().map(|home| home.join(".local/bin"));
+    let paths = paths.chain(local);
+    #[cfg(windows)]
+    let paths = paths.chain(dirs::data_local_dir().map(|p| p.join("agy/bin")));
+    #[cfg(target_os = "macos")]
+    let paths = paths.chain(["/opt/homebrew/bin".into(), "/usr/local/bin".into()]);
+    Ok(std::env::join_paths(paths)?)
+
+}
+
+pub(super) fn provider_executable(name: &str) -> Result<std::path::PathBuf> {
+    let filename = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    std::env::split_paths(&agy_path()?).filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(&filename)).find(|file| file.is_file())
+        .with_context(|| format!("Could not find {filename}. Install the native CLI and restart the switcher."))
+}
+
+impl AgyUsageInfo {
+    pub(super) fn headroom(&self) -> [Option<u8>; 2] {
+        [self.gemini.as_ref(), self.claude_and_gpt.as_ref()]
+            .map(|group| group.and_then(quota_remaining))
+    }
+}
+
+pub(super) fn read_usage(credential: &[u8]) -> Result<AgyUsageInfo> {
+    ensure!(
+        read_credential()? == credential,
+        "The agy login changed before checking quota"
+    );
+    let mut output = tempfile::tempfile()?;
+    let mut child = Command::new(provider_executable("agy")?)
+        .args(["usage", "--json"])
+        .env("PATH", agy_path()?)
+        .stdin(Stdio::null())
+        .stdout(output.try_clone()?)
+        .stderr(Stdio::null())
+        .spawn()
+        .context("Could not start agy usage")?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                ensure!(status.success(), "agy could not report account quota");
+                break;
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                result.context("Could not check the agy usage process")?;
+                bail!("agy usage timed out");
+            }
+        }
+    }
+    ensure!(
+        read_credential()? == credential,
+        "The agy login changed while checking quota"
+    );
+    output.rewind()?;
+    let value = serde_json::from_reader(output.take(128 * 1024))
+        .context("agy usage returned invalid JSON")?;
+    let usage = AgyUsageInfo {
+        email: None,
+        gemini: quota_windows(&value, AgyQuotaPool::Gemini),
+        claude_and_gpt: quota_windows(&value, AgyQuotaPool::ClaudeAndGpt),
+    };
+    ensure!(
+        usage.gemini.is_some() || usage.claude_and_gpt.is_some(),
+        "agy did not report quota for the current login"
+    );
+    Ok(usage)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) use super::agy_linux::{has_credential, read_credential, replace_credential, restore_missing_credential};
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) use super::antigravity::read_antigravity_credential as read_credential;
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn has_credential() -> Result<bool> {
+    match read_credential() {
+        Ok(_) => Ok(true),
+        Err(error) => {
+            #[cfg(windows)]
+            let missing = error.downcast_ref::<std::io::Error>()
+                .is_some_and(|cause| cause.raw_os_error() == Some(1168));
+            #[cfg(target_os = "macos")]
+            let missing = error.downcast_ref::<security_framework::base::Error>()
+                .is_some_and(|cause| cause.code() == -25300);
+            if missing { Ok(false) } else { Err(error) }
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn replace_credential(expected: &[u8], replacement: &[u8]) -> Result<()> {
+    ensure!(read_credential()? == expected, "The agy login changed during the switch");
+    super::antigravity::write_antigravity_credential(replacement)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn restore_missing_credential(previous: &[u8]) -> Result<()> {
+    if !has_credential()? {
+        ensure_stopped()?;
+        if !has_credential()? { super::antigravity::write_antigravity_credential(previous)?; }
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) fn ensure_stopped() -> Result<()> {
+    ensure!(super::antigravity::check_antigravity_processes()?.can_switch,
+        "Quit agy and Antigravity before switching the agy login");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn ensure_stopped() -> Result<()> {
+    let output = std::process::Command::new("ps")
+        .args(["x", "-o", "comm="])
+        .output()
+        .context("Could not check for running Antigravity processes")?;
+    ensure!(
+        output.status.success(),
+        "Could not check for running Antigravity processes"
+    );
+    ensure!(
+        !String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|name| { matches!(name.trim(), "agy" | "antigravity" | "antigravity-ide") }),
+        "Quit agy and Antigravity before switching the agy login"
+    );
+    Ok(())
+}
+
+fn email_from_status(value: &Value) -> Option<String> {
+    let email = value.get("email")?.as_str()?.trim();
+    let (user, domain) = email.split_once('@')?;
+    if user.is_empty()
+        || domain.is_empty()
+        || domain.contains('@')
+        || email.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    Some(email.to_lowercase())
+}
+
+/// The temporary status line receives the documented agy payload. Save only
+/// the email that identifies the login, never the rest of the terminal state.
+pub fn report_identity(path: &Path) -> Result<()> {
+    let input = std::io::stdin().take(128 * 1024);
+    let value = serde_json::from_reader(input)?;
+    if let Some(email) = email_from_status(&value) {
+        super::atomic::write_private(path, email.as_bytes())?;
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\"'\"'"))
+}
+
+pub(super) fn probe_identity() -> Result<String> {
+    let temp = tempfile::tempdir()?;
+    let identity = temp.path().join("email");
+    #[cfg(not(windows))]
+    let command = format!(
+        "{} --agy-account-probe {}",
+        shell_quote(&std::env::current_exe()?),
+        shell_quote(&identity)
+    );
+    #[cfg(windows)]
+    let command = r#"type nul >nul && "%SWITCHER_PROBE_EXE%" --agy-account-probe "%SWITCHER_PROBE_FILE%""#;
+    let settings = serde_json::json!({
+        "statusLine": { "type": "command", "command": command, "enabled": true }
+    });
+    let mut command = CommandBuilder::new(provider_executable("agy")?);
+    command.args(["--settings", &settings.to_string()]);
+    #[cfg(windows)]
+    { command.env("SWITCHER_PROBE_EXE", std::env::current_exe()?); command.env("SWITCHER_PROBE_FILE", &identity); }
+    command.env("TERM", "xterm-256color");
+    command.env("PATH", agy_path()?);
+
+    let pty = native_pty_system()
+        .openpty(PtySize {
+            rows: 32,
+            cols: 120,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(|error| anyhow::anyhow!("Could not open a terminal for agy: {error}"))?;
+    let mut reader = pty
+        .master
+        .try_clone_reader()
+        .map_err(|error| anyhow::anyhow!("Could not read the agy terminal: {error}"))?;
+    let mut child = pty
+        .slave
+        .spawn_command(command)
+        .map_err(|error| anyhow::anyhow!("Could not start agy to check its account: {error}"))?;
+    drop(pty.slave);
+    std::thread::spawn(move || std::io::copy(&mut reader, &mut std::io::sink()));
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let observed = loop {
+        if let Ok(email) = std::fs::read_to_string(&identity) {
+            break Some(email);
+        }
+        if Instant::now() >= deadline || !matches!(child.try_wait(), Ok(None)) {
+            break std::fs::read_to_string(&identity).ok();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    if matches!(child.try_wait(), Ok(None)) {
+        child
+            .kill()
+            .context("Could not close the agy account check")?;
+        child
+            .wait()
+            .context("Could not wait for the agy account check to exit")?;
+    }
+    drop(pty.master);
+    if let Some(email) = observed {
+        return Ok(email);
+    }
+    bail!("agy did not report a signed-in email. Open agy and verify its Google login.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_is_bound_to_both_windows_of_the_selected_model_group() {
+        let response = "Gemini Models\tWeekly Limit Remaining\t0%\t2026-12-14T17:41:17Z\nGemini Models\tFive Hour Limit Remaining\t72%\t\nClaude and GPT models\tWeekly Limit Remaining\t100%\t\nClaude and GPT models\tFive Hour Limit Remaining\t95%\t";
+        let usage = |status, response| serde_json::json!({"status": status, "response": response});
+        let output = usage("SUCCESS", response);
+        let gemini = quota_windows(&output, AgyQuotaPool::Gemini).unwrap();
+        assert_eq!(quota_remaining(&gemini), Some(0));
+        assert_eq!(
+            gemini.weekly.unwrap().reset_at.as_deref(),
+            Some("2026-12-14T17:41:17+00:00")
+        );
+        assert_eq!(gemini.five_hour.unwrap().reset_at, None);
+        let claude = quota_windows(&output, AgyQuotaPool::ClaudeAndGpt).unwrap();
+        assert_eq!(quota_remaining(&claude), Some(95));
+        assert!(quota_windows(&usage("ERROR", response), AgyQuotaPool::Gemini).is_none());
+        let partial = quota_windows(
+            &usage("SUCCESS", response.lines().next().unwrap()),
+            AgyQuotaPool::Gemini,
+        )
+        .unwrap();
+        assert_eq!(partial.weekly.as_ref().unwrap().remaining_percent, 0);
+        assert_eq!(quota_remaining(&partial), None);
+    }
+
+    #[test]
+    fn reads_only_an_explicit_signed_in_email() {
+        assert_eq!(
+            email_from_status(&serde_json::json!({
+                "email": " Work@Example.com ", "conversation_title": "private"
+            }))
+            .as_deref(),
+            Some("work@example.com")
+        );
+        assert!(email_from_status(&serde_json::json!({"email": "Gemini API key"})).is_none());
+        assert!(email_from_status(&serde_json::json!({"title": "work@example.com"})).is_none());
+    }
+}

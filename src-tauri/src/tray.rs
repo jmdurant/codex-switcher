@@ -15,8 +15,7 @@ use tauri::{
 use crate::{
     api::usage::get_account_usage,
     auth::{
-        get_account, get_accounts_file, get_live_antigravity_usage, load_accounts,
-        load_app_settings, AntigravityUsageInfo,
+        get_account, get_accounts_file, load_accounts, load_app_settings,
     },
     commands::{
         is_codex_running_switch_block, restore_main_window, switch_account_by_id,
@@ -25,13 +24,29 @@ use crate::{
     types::{AccountsStore, TrayDisplayMode, UsageInfo},
 };
 
+#[cfg(not(target_os = "linux"))]
+use crate::auth::{get_live_antigravity_usage, AntigravityUsageInfo};
+use crate::auth::antigravity_cli::{AgyQuotaGroup, AgyUsageInfo};
+
 static TRAY_USAGE: LazyLock<Mutex<HashMap<String, UsageInfo>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static TRAY_SWITCH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static TRAY_SWITCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(target_os = "linux"))]
 static ANTIGRAVITY_USAGE: LazyLock<Mutex<Option<AntigravityUsageInfo>>> =
     LazyLock::new(|| Mutex::new(None));
-static CLAUDE_USAGE: LazyLock<Mutex<Option<crate::auth::claude_usage::ClaudeUsage>>> =
+static AGY_USAGE: Mutex<AgyTrayUsage> = Mutex::new(AgyTrayUsage {
+    generation: 0,
+    report: None,
+    accounts: Vec::new(),
+});
+
+struct AgyTrayUsage {
+    generation: u64,
+    report: Option<Result<AgyUsageInfo, ()>>,
+    accounts: Vec<crate::auth::AntigravityAccountInfo>,
+}
+static CLAUDE_USAGE: LazyLock<Mutex<Option<crate::auth::claude::ClaudeState>>> =
     LazyLock::new(|| Mutex::new(None));
 
 const TRAY_ID: &str = "codex-switcher-tray";
@@ -41,6 +56,7 @@ const ACCOUNTS_CHANGED_EVENT: &str = "accounts-changed";
 const SWITCH_ACCOUNT_BLOCKED_EVENT: &str = "switch-account-blocked";
 const ACCOUNT_ITEM_PREFIX: &str = "account:";
 const ANTIGRAVITY_MENU_PREFIX: &str = "antigravity:";
+const PROVIDER_TRAY_EVENT: &str = "provider-tray-action";
 const OPEN_ITEM_ID: &str = "open";
 const OPEN_CODEX_ITEM_ID: &str = "open-codex";
 const QUIT_ITEM_ID: &str = "quit";
@@ -88,6 +104,8 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
 
     watch_accounts_file(app.clone());
     poll_active_account_usage(app.clone());
+    poll_agy_usage(app.clone());
+    #[cfg(not(target_os = "linux"))]
     poll_antigravity_usage(app.clone());
     poll_claude_usage(app.clone());
     Ok(())
@@ -262,6 +280,8 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>, store: &AccountsStore) -> tauri::R
         }
     }
 
+    append_agy_usage(app, &menu)?;
+    #[cfg(not(target_os = "linux"))]
     append_antigravity_usage(app, &menu)?;
     append_claude_usage(app, &menu)?;
 
@@ -314,6 +334,19 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
         }
         QUIT_ITEM_ID => app.exit(0),
         _ => {
+            if let Some((provider, action)) = item_id.split_once(':') {
+                if matches!(provider, "agy" | "claude") {
+                    if action == "manage" || action.starts_with("manage:") || action.starts_with("account:") {
+                        refresh_menu(app);
+                        show_main_window(app);
+                        let _ = app.emit_to("main", PROVIDER_TRAY_EVENT, serde_json::json!({
+                            "provider": provider,
+                            "accountId": action.strip_prefix("account:"),
+                        }));
+                    }
+                    return;
+                }
+            }
             if item_id.starts_with(ANTIGRAVITY_MENU_PREFIX) {
                 refresh_antigravity_usage(app.clone());
                 return;
@@ -633,6 +666,18 @@ fn poll_active_account_usage<R: Runtime>(app: AppHandle<R>) {
     });
 }
 
+fn poll_agy_usage<R: Runtime>(app: AppHandle<R>) {
+    std::thread::spawn(move || loop {
+        if let Ok(cache) = AGY_USAGE.lock() {
+            let generation = cache.generation;
+            drop(cache);
+            update_agy_usage(&app, generation);
+        }
+        std::thread::sleep(Duration::from_secs(60));
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
 fn poll_antigravity_usage<R: Runtime>(app: AppHandle<R>) {
     std::thread::spawn(move || loop {
         if let Ok(usage) = tauri::async_runtime::block_on(get_live_antigravity_usage()) {
@@ -647,28 +692,90 @@ fn poll_antigravity_usage<R: Runtime>(app: AppHandle<R>) {
 
 fn poll_claude_usage<R: Runtime>(app: AppHandle<R>) {
     std::thread::spawn(move || loop {
-        let usage = crate::auth::claude::state().ok().and_then(|state| state.usage);
-        if let Ok(mut cache) = CLAUDE_USAGE.lock() { *cache = usage; }
-        refresh_menu(&app);
+        update_claude_usage(&app);
         std::thread::sleep(Duration::from_secs(60));
     });
 }
 
+fn update_claude_usage<R: Runtime>(app: &AppHandle<R>) {
+    let state = crate::auth::claude::state().ok();
+    if let Ok(mut cache) = CLAUDE_USAGE.lock() { *cache = state; }
+    refresh_menu(app);
+}
+
+pub(crate) fn refresh_claude_usage<R: Runtime>(app: AppHandle<R>) {
+    std::thread::spawn(move || update_claude_usage(&app));
+}
+
 fn append_claude_usage<R: Runtime>(app: &AppHandle<R>, menu: &Menu<R>) -> tauri::Result<()> {
-    let Some(usage) = CLAUDE_USAGE.lock().ok().and_then(|v| v.clone()) else { return Ok(()); };
+    let cache = CLAUDE_USAGE.lock().ok();
+    let state = cache.as_deref().and_then(Option::as_ref);
+    let title = state.and_then(|view| view.current_email.as_deref())
+        .map_or_else(|| "Claude Code".to_owned(), |email| format!("Claude Code · {email}"));
+    let provider = Submenu::with_items(app, menu_label(&title), true, &[])?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
-    menu.append(&MenuItemBuilder::with_id("claude:heading", "Claude Code").enabled(false).build(app)?)?;
     let now = chrono::Utc::now().timestamp();
-    for (id, name, window) in [("five-hour", "5-hour", usage.five_hour), ("weekly", "Weekly", usage.seven_day)] {
-        if let Some(window) = window.filter(|v| v.resets_at > now) {
-            let stale = now.saturating_sub(usage.observed_at) > 300;
-            let label = format!("{name}: {:.0}% left{}", 100.0 - window.used_percent, if stale { " (last reported)" } else { "" });
-            menu.append(&MenuItemBuilder::with_id(format!("claude:{id}"), label).enabled(false).build(app)?)?;
+    if let Some(usage) = state.and_then(|view| view.usage.as_ref()) {
+        for (id, name, window) in [("five-hour", "5-hour", &usage.five_hour), ("weekly", "Weekly", &usage.seven_day)] {
+            if let Some(window) = window.as_ref().filter(|v| v.resets_at > now) {
+                let stale = now.saturating_sub(usage.observed_at) > 300;
+                let label = format!("{name}: {:.0}% left{}", 100.0 - window.used_percent, if stale { " (last reported)" } else { "" });
+                provider.append(&MenuItemBuilder::with_id(format!("claude:manage:quota:{id}"), label).build(app)?)?;
+            }
         }
     }
+    if let Some(view) = state {
+        if !view.accounts.is_empty() { provider.append(&PredefinedMenuItem::separator(app)?)?; }
+        for account in &view.accounts {
+            let active = account.matches_login;
+            let label = if account.needs_login { format!("{} · sign in again", account.name) } else { account.name.clone() };
+            let id = if active || account.needs_login { format!("claude:manage:{}", account.id) } else { format!("claude:account:{}", account.id) };
+            provider.append(&CheckMenuItemBuilder::with_id(id, menu_label(&label)).checked(active).build(app)?)?;
+        }
+    }
+    provider.append(&MenuItemBuilder::with_id("claude:manage", "Manage Claude accounts…").build(app)?)?;
+    menu.append(&provider)?;
     Ok(())
 }
 
+fn append_agy_usage<R: Runtime>(app: &AppHandle<R>, menu: &Menu<R>) -> tauri::Result<()> {
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
+    let cache = AGY_USAGE.lock().ok();
+    let usage = cache.as_ref().and_then(|cache| cache.report.as_ref()).and_then(|report| report.as_ref().ok());
+    let email = usage.and_then(|report| report.email.as_deref());
+    let title = email.map_or_else(|| "agy".to_owned(), |email| format!("agy · {email}"));
+    let provider = Submenu::with_items(app, menu_label(&title), true, &[])?;
+    if let Some(usage) = usage {
+        for (id, label) in [
+            ("gemini", agy_quota_label("Gemini", usage.gemini.as_ref())),
+            ("claude-gpt", agy_quota_label("Claude and GPT", usage.claude_and_gpt.as_ref())),
+        ] {
+            provider.append(&MenuItemBuilder::with_id(format!("agy:manage:quota:{id}"), menu_label(&label)).build(app)?)?;
+        }
+    }
+    if let Some(cache) = cache.as_ref() {
+        if !cache.accounts.is_empty() { provider.append(&PredefinedMenuItem::separator(app)?)?; }
+        for account in &cache.accounts {
+            let active = email.is_some() && account.email.as_deref() == email;
+            let id = if active { format!("agy:manage:{}", account.id) } else { format!("agy:account:{}", account.id) };
+            provider.append(&CheckMenuItemBuilder::with_id(id, menu_label(&account.name)).checked(active).build(app)?)?;
+        }
+    }
+    provider.append(&MenuItemBuilder::with_id("agy:manage", "Manage agy accounts…").build(app)?)?;
+    menu.append(&provider)?;
+    Ok(())
+}
+
+fn agy_quota_label(name: &str, group: Option<&AgyQuotaGroup>) -> String {
+    let remaining = |window: Option<&crate::auth::antigravity_cli::AgyQuotaWindow>| {
+        window.map_or("—".into(), |value| format!("{}%", value.remaining_percent))
+    };
+    let five_hour = remaining(group.and_then(|value| value.five_hour.as_ref()));
+    let weekly = remaining(group.and_then(|value| value.weekly.as_ref()));
+    format!("{name} · 5h {five_hour} left · Week {weekly} left")
+}
+
+#[cfg(not(target_os = "linux"))]
 fn append_antigravity_usage<R: Runtime>(app: &AppHandle<R>, menu: &Menu<R>) -> tauri::Result<()> {
     menu.append(&PredefinedMenuItem::separator(app)?)?;
     menu.append(
@@ -712,6 +819,7 @@ fn append_antigravity_usage<R: Runtime>(app: &AppHandle<R>, menu: &Menu<R>) -> t
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
 fn default_antigravity_models(
     usage: &AntigravityUsageInfo,
 ) -> Vec<&crate::auth::AntigravityModelUsage> {
@@ -727,6 +835,35 @@ fn default_antigravity_models(
         .collect()
 }
 
+#[cfg(target_os = "linux")]
+fn refresh_antigravity_usage<R: Runtime>(app: AppHandle<R>) {
+    refresh_agy_usage(app);
+}
+
+pub(crate) fn refresh_agy_usage<R: Runtime>(app: AppHandle<R>) {
+    let Ok(mut cache) = AGY_USAGE.lock() else { return; };
+    cache.generation = cache.generation.wrapping_add(1);
+    cache.report = None;
+    let generation = cache.generation;
+    drop(cache);
+    refresh_menu(&app);
+    std::thread::spawn(move || update_agy_usage(&app, generation));
+}
+
+fn update_agy_usage<R: Runtime>(app: &AppHandle<R>, generation: u64) {
+    let report = crate::auth::get_live_agy_usage().map_err(|_| ());
+    let accounts = crate::auth::list_antigravity_accounts().unwrap_or_default()
+        .into_iter().filter(|account| account.linux_agy).collect();
+    let Ok(mut cache) = AGY_USAGE.lock() else { return; };
+    if cache.generation == generation {
+        cache.report = Some(report);
+        cache.accounts = accounts;
+        drop(cache);
+        refresh_menu(app);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 fn refresh_antigravity_usage<R: Runtime>(app: AppHandle<R>) {
     std::thread::spawn(move || {
         if let Ok(usage) = tauri::async_runtime::block_on(get_live_antigravity_usage()) {
@@ -738,6 +875,7 @@ fn refresh_antigravity_usage<R: Runtime>(app: AppHandle<R>) {
     });
 }
 
+#[cfg(not(target_os = "linux"))]
 fn compare_model_versions(left: &str, right: &str) -> std::cmp::Ordering {
     let numbers = |value: &str| {
         value
@@ -764,6 +902,19 @@ fn compare_model_versions(left: &str, right: &str) -> std::cmp::Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn agy_tray_quota_distinguishes_exhausted_and_unavailable_windows() {
+        let group = AgyQuotaGroup {
+            weekly: Some(crate::auth::antigravity_cli::AgyQuotaWindow {
+                remaining_percent: 0,
+                reset_at: None,
+            }),
+            five_hour: None,
+        };
+        assert_eq!(agy_quota_label("Gemini", Some(&group)), "Gemini · 5h — left · Week 0% left");
+    }
 
     #[test]
     fn popup_stays_on_the_clicked_monitor_including_negative_coordinates() {

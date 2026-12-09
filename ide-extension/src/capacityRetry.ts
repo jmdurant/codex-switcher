@@ -4,13 +4,13 @@ import { cleanTerminalText, fingerprint, SESSION_ID, type Goal } from "./goal.ts
 import { isNonVisualUpdate } from "./goalDialogCleanup.ts";
 
 export interface RetryTurn { id: string; status: string; error?: { codexErrorInfo?: unknown; message?: unknown }; completedAt?: number }
-export function overloaded(turn: RetryTurn | null): turn is RetryTurn {
+export function overloaded(turn: RetryTurn | null): boolean {
   if (turn?.status !== "failed") return false;
   const code = turn.error?.codexErrorInfo;
   const message = typeof turn.error?.message === "string" ? turn.error.message : "";
   return code === "serverOverloaded" || code === "server_overloaded" || /selected model is at capacity/i.test(message);
 }
-export function networkPermissionRevoked(turn: RetryTurn | null): turn is RetryTurn {
+export function networkPermissionRevoked(turn: RetryTurn | null): boolean {
   return turn?.status === "failed" &&
     typeof turn.error?.message === "string" &&
     /Fatal error: application network permission was revoked/i.test(turn.error.message);

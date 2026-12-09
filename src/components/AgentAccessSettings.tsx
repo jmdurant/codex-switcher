@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
 import { invokeBackend, isTauriRuntime } from "../lib/platform";
-import type { AccountInfo } from "../types";
+import type { AccountInfo, AntigravityAccountInfo, ClaudeState } from "../types";
 
 interface Access {
   enabled: boolean;
   allow_switch: boolean;
+  allow_claude_switch: boolean;
+  allow_agy_switch: boolean;
   allow_interrupt: boolean;
   allow_resets: boolean;
   allow_all_accounts: boolean;
@@ -12,7 +14,7 @@ interface Access {
   reset_max_remaining_percent: number;
   cooldown_seconds: number;
 }
-interface Connection { settings: Access; command: string; args: string[]; backend_alive: boolean }
+interface Connection { settings: Access; command: string; args: string[]; backend_alive: boolean; agy_supported: boolean }
 interface Operation { operation_id: string; tool: string; state: string; error: string | null; result: { resume_requested_sessions?: number; resume_verified?: boolean } | null }
 
 export function AgentAccessSettings({ accounts }: { accounts: AccountInfo[] }) {
@@ -21,6 +23,20 @@ export function AgentAccessSettings({ accounts }: { accounts: AccountInfo[] }) {
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [providerAccounts, setProviderAccounts] = useState<{ id: string; label: string }[]>([]);
+  useEffect(() => {
+    if (!connection?.settings.enabled || connection.settings.allow_all_accounts) return;
+    let stopped = false;
+    void Promise.all([
+      connection.settings.allow_claude_switch
+        ? invokeBackend<ClaudeState>("get_claude_state").then((state) => state.accounts.map((a) => ({ id: a.id, label: `Claude · ${a.name}` }))).catch(() => [])
+        : [],
+      connection.agy_supported && connection.settings.allow_agy_switch
+        ? invokeBackend<AntigravityAccountInfo[]>("list_antigravity_accounts").then((list) => list.filter((a) => a.linux_agy).map((a) => ({ id: a.id, label: `agy · ${a.name}` }))).catch(() => [])
+        : [],
+    ]).then(([claude, agy]) => { if (!stopped) setProviderAccounts([...claude, ...agy]); });
+    return () => { stopped = true; };
+  }, [connection?.settings.enabled, connection?.settings.allow_all_accounts, connection?.settings.allow_claude_switch, connection?.settings.allow_agy_switch, connection?.agy_supported]);
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let cancelled = false;
@@ -56,8 +72,10 @@ export function AgentAccessSettings({ accounts }: { accounts: AccountInfo[] }) {
         <label className="flex items-center gap-2 text-sm font-medium"><input type="checkbox" checked={settings.enabled} onChange={e => void update({ enabled: e.target.checked })} />Enable local agent access</label>
         <fieldset disabled={!settings.enabled} className="space-y-3 border-l-2 border-gray-200 pl-3 disabled:opacity-50 dark:border-gray-700">
           <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={settings.allow_switch} onChange={e => void update({ allow_switch: e.target.checked })} />Allow account switching</label>
+          <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={settings.allow_claude_switch} onChange={e => void update({ allow_claude_switch: e.target.checked })} />Allow access to Claude accounts</label>
+          {connection?.agy_supported && <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={settings.allow_agy_switch} onChange={e => void update({ allow_agy_switch: e.target.checked })} />Allow access to agy accounts</label>}
           <label className="flex items-start gap-2 text-sm"><input className="mt-1" type="checkbox" checked={settings.allow_interrupt} onChange={e => void update({ allow_interrupt: e.target.checked })} />Allow stopping and resuming captured IDE sessions</label>
-          <p className="text-xs text-gray-500 dark:text-gray-400">Switching affects the shared local Codex login. Agent requests are refused if any running Codex process lacks an exact captured IDE session. The native Codex desktop app is not automatically resumed.</p>
+          <p className="text-xs text-gray-500 dark:text-gray-400">Only Codex can stop and resume a captured IDE session. Claude and agy must exit before an agent can switch their login.</p>
           <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={settings.allow_resets} onChange={e => void update({ allow_resets: e.target.checked })} />Allow spending banked resets</label>
           <p className="text-xs text-gray-500 dark:text-gray-400">Spends a specific reset on the active account. May forfeit remaining quota and change reset dates. These settings provide standing permission; each request is recorded below.</p>
           <label className="flex flex-wrap items-center gap-2 text-sm">Spend only when a quota window has at most
@@ -70,9 +88,9 @@ export function AgentAccessSettings({ accounts }: { accounts: AccountInfo[] }) {
               {[60,120,300,600].map(n => <option key={n} value={n}>{n / 60} min</option>)}
             </select>
           </label>
-          <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={settings.allow_all_accounts} onChange={e => void update({ allow_all_accounts: e.target.checked })} />Allow all ChatGPT accounts</label>
+          <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={settings.allow_all_accounts} onChange={e => void update({ allow_all_accounts: e.target.checked })} />Allow all saved accounts for enabled providers</label>
           {!settings.allow_all_accounts && <div className="max-h-40 space-y-2 overflow-y-auto">
-            {accounts.filter(a => a.auth_mode === "chat_g_p_t").map(a => <label key={a.id} className="flex items-center gap-2 text-xs"><input type="checkbox" checked={settings.allowed_account_ids.includes(a.id)} onChange={e => void update({ allowed_account_ids: e.target.checked ? [...settings.allowed_account_ids,a.id] : settings.allowed_account_ids.filter(id => id !== a.id) })} />{a.name}</label>)}
+            {[...accounts.filter(a => a.auth_mode === "chat_g_p_t").map(a => ({ id: a.id, label: `Codex · ${a.name}` })), ...providerAccounts].map(a => <label key={a.id} className="flex items-center gap-2 text-xs"><input type="checkbox" checked={settings.allowed_account_ids.includes(a.id)} onChange={e => void update({ allowed_account_ids: e.target.checked ? [...settings.allowed_account_ids,a.id] : settings.allowed_account_ids.filter(id => id !== a.id) })} />{a.label}</label>)}
           </div>}
         </fieldset>
       </fieldset>

@@ -1,5 +1,31 @@
 # AI Account Switcher Resume
 
+## Terminal recovery settings
+
+Open Settings and search for `@ext:jmdurant.ai-account-switcher-resume`. Under
+**Terminal recovery**, set capacity retries, network goal recovery, update
+pickers, and stale goal dialogs to **Off**, **Ask**, or **Automatic**. Ask
+offers to show the terminal for manual handling. Capacity retries offer
+**Copy continue**. Existing defaults are preserved, including a previously
+disabled stale-dialog preference. Network goal recovery also honors the
+desktop goal-continuation preference.
+
+With the relevant terminal selected, open the Command Palette:
+
+- **AI Account Switcher: Add Recovery Rule** lets you paste a case-insensitive
+  literal phrase, choose the provider and action, preview the match, and save
+  it in Ask mode. Edit **Custom Rules** in user settings to change its mode.
+- **AI Account Switcher: Preview Recovery Rule** tests a candidate without
+  saving or sending input. For Codex the sample is the latest turn's error
+  when that turn failed. For Claude and agy it is recent observed CLI output.
+- **AI Account Switcher: Explain Last Stop** shows the last decision observed
+  in the selected terminal, or checks the latest Codex turn if none was recorded.
+
+Built-in Codex matches take precedence; the first enabled custom match wins.
+Custom rules reuse capacity or network recovery. Both the rule and the case
+must allow automatic handling. Claude and agy rules only notify.
+The extension keeps terminal samples in memory for the current execution.
+
 ## Linux terminal recovery (0.2.32)
 
 Automatic identification can repaint a Linux Codex PTY through `/proc` and
@@ -69,11 +95,10 @@ Native CLI testing confirmed that clearing the test goal dismissed the observed
 resume dialog with one Escape and returned to the input prompt. Codex can retain
 a stale paused-goal footer until its session refreshes.
 
-Companion extension for AI Account Switcher. It observes Codex and `agy`
+Companion extension for AI Account Switcher. It observes Codex, Claude Code, and `agy`
 commands through VS Code-compatible terminal shell integration. When the
 switcher changes profiles, the extension captures active terminal sessions and
-resumes them in the same terminal (or a replacement terminal after the IDE has
-restarted).
+opens each captured conversation in a fresh terminal. The original shell stays open.
 
 The bridge is local-only and exchanges fixed tool identifiers, workspace paths,
 and optional exact session IDs and goal fingerprints through
@@ -137,7 +162,10 @@ platforms require relinking after interactive conversation changes. The extensio
 also invalidates a binding when later `/status` output shows a different ID.
 
 An unidentified Codex session is excluded from capture regardless of the goal
-continuation setting. `agy` continues to use `agy --continue`.
+continuation setting. For Claude Code and `agy`, the desktop captures the
+integrated terminal before exit and resumes it after the account switch succeeds.
+The extension uses `claude --resume <id>` or `agy --conversation <id>` when it
+has the ID. When the ID is unknown, choose the conversation manually after switching. Start the CLI after shell integration is active.
 
 When capture fails, open **Output → AI Account Switcher Resume** in the editor.
 Version 0.2.27 logs a fresh discovery pass for each switch request: whether the
@@ -237,4 +265,6 @@ This disables approval prompts and sandboxing for the resumed session.
 Explicit sandbox/approval options, `--full-auto`, or `--approve-for-me` suppress
 this fallback; existing Codex configuration then controls resumed permissions.
 Detection uses launch options from shell integration; configuration files and
-in-session permission changes are not inspected. agy still uses `agy --continue`.
+in-session permission changes are not inspected. Claude Code and `agy` capture
+supports standard interactive launches; custom launch environments should be
+reopened manually.

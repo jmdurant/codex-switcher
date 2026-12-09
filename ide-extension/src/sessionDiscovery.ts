@@ -28,6 +28,29 @@ export async function discoverSessions(scriptPath: string): Promise<SessionOwner
   return parseOwners(JSON.parse(stdout.replace(/^\uFEFF/, "")));
 }
 
+export async function claudeSessionForTerminal(config: string, terminalPid: number, cwd: string): Promise<string | undefined> {
+  if (process.platform !== "linux") return undefined;
+  const folder = path.join(config, "sessions");
+  const entries = await fs.readdir(folder).catch(() => [] as string[]);
+  const owners = await Promise.all(entries.filter(name => /^\d+\.json$/.test(name)).map(async name => {
+    try {
+      const record = JSON.parse(await fs.readFile(path.join(folder, name), "utf8"));
+      if (`${record.pid}.json` !== name || !SESSION_ID.test(record.sessionId) || record.cwd !== cwd) return undefined;
+      let pid = Number(record.pid);
+      for (let depth = 0; depth < 32 && pid > 1; depth++) {
+        const stat = await fs.readFile(`/proc/${pid}/stat`, "utf8");
+        const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+        if (depth === 0 && (fields[0] === "Z" || fields[19] !== String(record.procStart))) return undefined;
+        pid = Number(fields[1]);
+        if (pid === terminalPid) return String(record.sessionId).toLowerCase();
+      }
+    } catch { /* The process or its session file may have disappeared. */ }
+    return undefined;
+  }));
+  const exact = owners.filter(id => id !== undefined);
+  return exact.length === 1 ? exact[0] : undefined;
+}
+
 /** Parse lsof's machine-readable names, shared by macOS and other Unix hosts. */
 export function lsofNames(output: string): string[] {
   return output.split(/[\n\0]/).filter(line => line.startsWith("n")).map(line => line.slice(1));

@@ -107,8 +107,13 @@ pub fn run() {
             rename_account,
             list_antigravity_accounts,
             commands::claude::get_claude_state,
+            commands::antigravity::add_provider_account,
+            commands::claude::refresh_claude_tray,
             commands::claude::capture_claude_account,
             commands::claude::switch_claude_account,
+            commands::claude::auto_switch_claude_account,
+            commands::antigravity::auto_switch_agy_account,
+            commands::antigravity::get_agy_usage,
             commands::claude::delete_claude_account,
             commands::claude::set_claude_usage_tracking,
             capture_current_antigravity_account,
@@ -141,6 +146,7 @@ pub fn run() {
             // Process detection
             check_codex_processes,
             kill_codex_processes,
+            commands::get_ide_companions,
             prepare_ide_resume,
             complete_ide_resume,
             // Tray window

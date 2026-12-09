@@ -1,8 +1,8 @@
 {
   "name": "ai-account-switcher-resume",
   "displayName": "AI Account Switcher Resume",
-  "description": "Resumes Codex and agy integrated-terminal sessions after AI Account Switcher changes profiles.",
-  "version": "0.2.32",
+  "description": "Resumes Codex, Claude Code, and agy integrated-terminal sessions after AI Account Switcher changes profiles.",
+  "version": "0.2.35",
   "publisher": "jmdurant",
   "private": true,
   "engines": {
@@ -16,37 +16,134 @@
   ],
   "main": "./dist/extension.js",
   "contributes": {
-    "configuration": {
-      "title": "AI Account Switcher Resume",
-      "properties": {
-        "aiAccountSwitcherResume.capacityRetry": {
-          "type": "string",
-          "enum": [
-            "off",
-            "ask",
-            "automatic"
-          ],
-          "default": "automatic",
-          "scope": "window",
-          "description": "Retry confirmed model-capacity failures. Automatic sends continue only to observed background Codex terminals with a fresh empty prompt and an eligible goal (or no goal). Other sessions offer Copy continue. Five automatic attempts per hour per session; never spends resets or switches accounts."
-        },
-        "aiAccountSwitcherResume.cleanupStaleGoalDialogs": {
-          "type": "boolean",
-          "default": true,
-          "scope": "window",
-          "description": "Dismiss an observed goal-resume dialog in a session resumed by this extension when fresh checks confirm its goal was cleared or the same goal completed. Valid paused goals and other prompts are left alone."
-        },
-        "aiAccountSwitcherResume.enabled": {
-          "type": "boolean",
-          "default": true,
-          "description": "Capture and resume Codex and agy commands when AI Account Switcher changes profiles."
+    "configuration": [
+      {
+        "title": "AI Account Switcher Resume",
+        "properties": {
+          "aiAccountSwitcherResume.enabled": {
+            "type": "boolean",
+            "default": true,
+            "description": "Capture and resume Codex, Claude Code, and agy commands when AI Account Switcher changes profiles."
+          }
+        }
+      },
+      {
+        "title": "Terminal recovery",
+        "properties": {
+          "aiAccountSwitcherResume.capacityRetry": {
+            "type": "string",
+            "enum": [
+              "off",
+              "ask",
+              "automatic"
+            ],
+            "default": "automatic",
+            "scope": "window",
+            "description": "Retry confirmed model-capacity failures. Automatic sends continue only to observed background Codex terminals with a fresh empty prompt and an eligible goal (or no goal). Other sessions offer Copy continue. Five automatic attempts per hour per session; never spends resets or switches accounts."
+          },
+          "aiAccountSwitcherResume.cleanupStaleGoalDialogs": {
+            "type": "boolean",
+            "default": true,
+            "scope": "window",
+            "description": "Dismiss an observed goal-resume dialog in a session resumed by this extension when fresh checks confirm its goal was cleared or the same goal completed. Valid paused goals and other prompts are left alone.",
+            "deprecationMessage": "Use Stale Goal Dialog."
+          },
+          "aiAccountSwitcherResume.networkGoal": {
+            "type": "string",
+            "enum": [
+              "off",
+              "ask",
+              "automatic"
+            ],
+            "default": "automatic",
+            "scope": "window",
+            "description": "Recover an interrupted Codex goal after a network failure. Ask offers to show the terminal for manual handling."
+          },
+          "aiAccountSwitcherResume.updatePicker": {
+            "type": "string",
+            "enum": [
+              "off",
+              "ask",
+              "automatic"
+            ],
+            "default": "automatic",
+            "scope": "window",
+            "description": "Select Update now in a verified Codex CLI update picker and reopen the session. Ask offers to show the terminal for manual handling."
+          },
+          "aiAccountSwitcherResume.staleGoalDialog": {
+            "type": "string",
+            "enum": [
+              "off",
+              "ask",
+              "automatic"
+            ],
+            "default": "automatic",
+            "scope": "window",
+            "description": "Dismiss a verified stale goal dialog. An existing disabled cleanup preference continues to apply until you explicitly set this mode. Ask offers to show the terminal for manual handling."
+          },
+          "aiAccountSwitcherResume.customRules": {
+            "type": "array",
+            "default": [],
+            "scope": "application",
+            "description": "Literal message rules. Use Add Recovery Rule to preview and save. Built-in Codex failures take precedence. Claude and agy rules notify only.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "provider",
+                "message",
+                "action",
+                "mode"
+              ],
+              "properties": {
+                "provider": {
+                  "enum": [
+                    "codex",
+                    "claude",
+                    "agy"
+                  ]
+                },
+                "message": {
+                  "type": "string",
+                  "minLength": 4,
+                  "maxLength": 512
+                },
+                "action": {
+                  "enum": [
+                    "capacityRetry",
+                    "networkGoal",
+                    "notify"
+                  ]
+                },
+                "mode": {
+                  "enum": [
+                    "off",
+                    "ask",
+                    "automatic"
+                  ]
+                }
+              }
+            }
+          }
         }
       }
-    },
+    ],
     "commands": [
       {
         "command": "aiAccountSwitcherResume.linkCodexSession",
         "title": "AI Account Switcher: Link Codex Session"
+      },
+      {
+        "command": "aiAccountSwitcherResume.explainLastStop",
+        "title": "AI Account Switcher: Explain Last Stop"
+      },
+      {
+        "command": "aiAccountSwitcherResume.addRecoveryRule",
+        "title": "AI Account Switcher: Add Recovery Rule"
+      },
+      {
+        "command": "aiAccountSwitcherResume.previewRecoveryRule",
+        "title": "AI Account Switcher: Preview Recovery Rule"
       }
     ]
   },

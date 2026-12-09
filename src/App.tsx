@@ -49,6 +49,7 @@ import { QuotaOptions } from "./components/QuotaOptions";
 import { QuotaSettings } from "./components/QuotaSettings";
 import { STAGGER_STORAGE_KEY, hasFiveHourWindow, readStaggerLedger, selectStaggerWarmup, canStaggerWarm, reserveStaggerWarmup } from "./lib/staggeredWarmup";
 import { useAutoQuotaSwitch } from "./hooks/useAutoQuotaSwitch";
+import { useAutoSwitchPreference } from "./hooks/useProviderAutoSwitch";
 import { normalizeAutoQuotaPolicy } from "./lib/quotaOptions";
 import "./App.css";
 
@@ -187,6 +188,11 @@ function App() {
   const staggerRunningRef = useRef(false);
   const staggerModeRef = useRef(false);
   const [quotaSettingsOpen, setQuotaSettingsOpen] = useState(false);
+  const [agyAutoEnabled, setAgyAutoEnabled] = useAutoSwitchPreference("ai-account-switcher.agy-auto-switch", true);
+  const [agyAutoStatus, setAgyAutoStatus] = useState<{ checking: boolean; status: string | null }>({ checking: false, status: null });
+  const [claudeAutoEnabled, setClaudeAutoEnabled] = useAutoSwitchPreference("ai-account-switcher.claude-auto-switch", true);
+  const [claudeAutoStatus, setClaudeAutoStatus] = useState<{ checking: boolean; status: string | null }>({ checking: false, status: null });
+  const agySwitchingAvailable = isTauriRuntime();
   const [autoQuotaEnabled, setAutoQuotaEnabled] = useState(() => {
     try { const stored = localStorage.getItem("ai-account-switcher.auto-quota-selection-v2"); return stored === null || stored === "true"; }
     catch { return false; }
@@ -2104,6 +2110,8 @@ function App() {
           open={quotaSettingsOpen}
           onClose={() => setQuotaSettingsOpen(false)}
           autoEnabled={autoQuotaEnabled}
+          agyAutoSwitch={agySwitchingAvailable ? { enabled: agyAutoEnabled, onChange: setAgyAutoEnabled, ...agyAutoStatus } : undefined}
+          claudeAutoSwitch={isTauriRuntime() ? { enabled: claudeAutoEnabled, onChange: setClaudeAutoEnabled, ...claudeAutoStatus } : undefined}
           autoPolicy={autoQuotaPolicy}
           onAutoPolicyChange={(policy) => {
             const normalized = normalizeAutoQuotaPolicy(policy);
@@ -2372,8 +2380,8 @@ function App() {
             )}
           </div>
         )}
-        <AntigravityAccounts />
-        <ClaudeAccounts />
+        <AntigravityAccounts autoEnabled={agyAutoEnabled} onAutoStatus={setAgyAutoStatus} />
+        <ClaudeAccounts autoEnabled={claudeAutoEnabled} onAutoStatus={setClaudeAutoStatus} />
       </main>
 
       {/* Refresh Success Toast */}

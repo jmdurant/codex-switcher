@@ -15,6 +15,7 @@ export interface IdeResumePreparation {
   requestId: string | null;
   capturedSessions: number;
   respondingClients: number;
+  diagnostics?: string[];
 }
 
 export interface IdeResumeCompletion {
@@ -54,7 +55,7 @@ export async function invokeBackend<T>(
 }
 
 export async function prepareIdeResume(
-  tool: "codex" | "agy"
+  tool: "codex" | "agy" | "claude"
 ): Promise<IdeResumePreparation | null> {
   if (!isTauriRuntime()) return null;
   try {

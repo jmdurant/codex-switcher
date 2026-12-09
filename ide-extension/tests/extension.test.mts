@@ -21,6 +21,7 @@ const compiled = await build({
       export { ownerForTerminal } from ${JSON.stringify(path.resolve("src/sessionDiscovery.ts"))};
       export async function discoverSessions() { return globalThis.getTestOwners(); }
       export async function discoverUnixCodexProcesses() { return []; }
+      export async function claudeSessionForTerminal() { return undefined; }
     `, resolveDir: process.cwd() }));
   } }],
 });
@@ -36,11 +37,18 @@ async function capacityScenario(change: string) {
   let verificationCalls = 0;
   const disposable = { dispose() {} };
   const terminal: any = { name: "Codex", processId: Promise.resolve(11), show() {}, sendText: (s: string) => sent.push(s), shellIntegration: { cwd: { fsPath: root } } };
+  const overrides: Record<string, unknown> = {};
+  if (change === "network_ask" || change === "network_off") overrides.networkGoal = change.slice(8);
+  if (change.startsWith("custom_")) {
+    overrides.customRules = [{ provider: "codex", action: "capacityRetry", message: "workers busy", mode: change === "custom_auto" ? "automatic" : "ask" }];
+    turn.error = { codexErrorInfo: "other", message: "All workers busy" };
+  }
+  if (change === "provider_notice") overrides.customRules = [{provider:"agy", action:"notify", message:"request paused", mode:"ask"}];
   const vscode: any = {
     env: { appName: "VS Code", clipboard: { async writeText() {} } },
-    commands: { registerCommand() { return disposable; } },
+    commands: { registerCommand(key: string, fn: any) { events[key] = fn; return disposable; } },
     workspace: { workspaceFolders: [{ uri: { scheme: "file", fsPath: root } }],
-      getConfiguration: () => ({ get: (key: string, fallback: any) => key === "capacityRetry" ? mode : key === "enabled" ? true : fallback }),
+      getConfiguration: () => ({ get: (key: string, fallback: any) => key === "capacityRetry" ? mode : key === "enabled" ? true : overrides[key] ?? fallback }),
       onDidChangeConfiguration: (fn: any) => { events.config = fn; return disposable; } },
     window: { terminals: [terminal], activeTerminal: undefined,
       createOutputChannel: () => ({ appendLine: (s: string) => messages.push(s), dispose() {} }),
@@ -51,6 +59,19 @@ async function capacityScenario(change: string) {
       showInformationMessage: async (s: string) => { messages.push(s); },
       showWarningMessage: async () => {} }
   };
+  if (change === "rule_commands") {
+    const config = vscode.workspace.getConfiguration();
+    config.update = async (key: string, value: unknown, target: number) => {
+      assert.equal(target, 1);
+      overrides[key] = value;
+    };
+    vscode.ConfigurationTarget = {Global: 1};
+    vscode.workspace.getConfiguration = () => config;
+    vscode.window.showQuickPick = async (choices: string[]) => choices[0];
+    vscode.window.showInputBox = async () => "workers busy";
+    vscode.window.showInformationMessage = async (message: string, choice?: string) => { messages.push(message); return choice; };
+    turn.error = {codexErrorInfo: "other", message: "All workers busy"};
+  }
   class Clock extends Date { static now() { return now; } }
   const module = { exports: {} as any };
   vm.runInNewContext(compiled.outputFiles[0].text + "\nmodule.exports.testPoll = pollCapacityRetries; module.exports.testNetworkPoll = pollNetworkGoalResumes; module.exports.blockCapacityRetries = () => { retryBlockedUntil = Date.now() + 120000; }; module.exports.setPendingGoal = (terminal, goal) => pendingGoals.set(terminal, { sessionId: goal.threadId, goal: captureGoal({...goal,status:'active'}), expiresAt: Date.now() + 60000, checking: false, timer: setTimeout(() => {}, 60000) });", {
@@ -62,8 +83,25 @@ async function capacityScenario(change: string) {
   });
   try {
     module.exports.activate({ subscriptions: [], extensionPath: root });
-    const ex = execution(change === "status_retry" ? "codex" : `codex resume ${id}`);
+    const ex = execution(change === "provider_notice" ? "agy" : change === "status_retry" ? "codex" : `codex resume ${id}`);
     events.start({ terminal, execution: ex, shellIntegration: terminal.shellIntegration });
+    if (change === "rule_commands") {
+      vscode.window.activeTerminal = terminal;
+      await events["aiAccountSwitcherResume.previewRecoveryRule"]();
+      assert.equal(overrides.customRules, undefined);
+      assert.ok(messages.some(s => s.includes("matches the latest failed turn")));
+      await events["aiAccountSwitcherResume.addRecoveryRule"]();
+      assert.equal((overrides.customRules as any[])[0].mode, "ask");
+      assert.deepEqual(sent, []);
+      return;
+    }
+    if (change === "provider_notice") {
+      ex.push("request ");
+      ex.push("paused");
+      await until(() => messages.some(s => s.includes("Custom agy message detected")));
+      assert.deepEqual(sent, []);
+      return;
+    }
     if (change === "status_retry") {
       ex.push(`\r\nSession: ${id}\r\n`);
       await until(() => messages.some(s => s.includes("verification failed")));
@@ -97,6 +135,7 @@ async function capacityScenario(change: string) {
       now += 20000;
       if (change === "network_prompt_changed") { ex.push("another prompt"); await new Promise(resolve => setTimeout(resolve, 10)); }
       await module.exports.testNetworkPoll();
+      if (change === "network_ask") assert.ok(messages.some(s => s.includes("Inspect this terminal")));
       const expected = change.startsWith("network_switch_idle") ? ["/goal resume"] : ["network_success", "network_after_switch", "network_blocked", "network_blocked_pending"].includes(change) ? [""] : [];
       assert.deepEqual(sent, expected);
       await module.exports.testNetworkPoll();
@@ -104,7 +143,12 @@ async function capacityScenario(change: string) {
       return;
     }
     await module.exports.testPoll();
-    if (change === "success") {
+    if (change === "focused" || change === "custom_ask") {
+      vscode.window.activeTerminal = terminal;
+      await events["aiAccountSwitcherResume.explainLastStop"]();
+      assert.match(messages.at(-1)!, change === "focused" ? /background terminal/ : /set to Ask/);
+    }
+    if (change === "success" || change === "custom_auto") {
       assert.deepEqual(sent,["continue"]);
       now += 60000;
       await module.exports.testPoll();
@@ -112,14 +156,14 @@ async function capacityScenario(change: string) {
       turn = {...turn,id:"01991234-1234-7123-8123-123456789aaa",status:"completed",error:null};
       await module.exports.testPoll();
       assert.ok(messages.some(s=>s.includes("acknowledged by a new turn")));
-    } else if (["paused", "blocked", "focused", "focus_during_wait"].includes(change)) assert.deepEqual(sent,["continue"]);
+    } else if (["paused", "blocked"].includes(change)) assert.deepEqual(sent,["continue"]);
     else assert.deepEqual(sent,[]);
   } finally { await module.exports.deactivate(); await fs.rm(root,{recursive:true,force:true}); }
 }
-for (const change of ["status_retry","success","ask","focused","quota","running","paused","blocked","budget_limited","unobserved","focus_during_wait","disabled","new_turn","typing","goal_changed"]) {
+for (const change of ["rule_commands","provider_notice","custom_ask","custom_auto","status_retry","success","ask","focused","quota","running","paused","blocked","budget_limited","unobserved","focus_during_wait","disabled","new_turn","typing","goal_changed"]) {
   test(`capacity extension flow: ${change}`, () => capacityScenario(change));
 }
-for (const change of ["network_success","network_after_switch","network_blocked","network_blocked_pending","network_switch_idle","network_switch_idle_pending","network_other_error","network_goal_complete","network_prompt_changed"]) {
+for (const change of ["network_ask","network_off","network_success","network_after_switch","network_blocked","network_blocked_pending","network_switch_idle","network_switch_idle_pending","network_other_error","network_goal_complete","network_prompt_changed"]) {
   test(`network goal resume flow: ${change}`, () => capacityScenario(change));
 }
 
@@ -142,12 +186,15 @@ function execution(command: string) {
 }
 
 async function scenario(options: {
+  provider?: "agy" | "claude";
+  unresolved?: boolean; unsupported?: boolean; retryWrite?: boolean; repurposed?: boolean; interruptedBatch?: boolean; updatePromptAtReady?: boolean;
   launchMode?: string; expectedYolo?: boolean;
   capturedStatus?: string; readyText?: string; phase?: string; disableBeforeReady?: boolean; disabledAtCapture?: boolean;
   beforeLaunch?: Record<string, unknown>; atReady?: Record<string, unknown>;
   expectContinuation?: boolean;
   autoDiscover?: boolean; recovered?: boolean;
   ambiguous?: boolean; missingShellCwd?: boolean; goalUnavailable?: boolean; twoUnknown?: boolean; staleShellCwd?: boolean; exitStartup?: boolean;
+  policy?: "off" | "ask";
   clearAtReady?: boolean; clearAfterPrompt?: boolean; expectCleanup?: boolean;
   networkFailureAtSwitch?: boolean;
 } = {}) {
@@ -176,21 +223,26 @@ async function scenario(options: {
   };
   if (options.staleShellCwd) terminal.shellIntegration.cwd = {fsPath: path.join(root, "stale-directory")};
   if (options.missingShellCwd) terminal.shellIntegration.cwd = undefined;
+  const originalShell = options.repurposed ? { ...terminal, processId: Promise.resolve(12),
+    dispose() { assert.fail("Disposed the repurposed shell"); },
+    sendText() { assert.fail("Typed into the repurposed shell"); },
+  } : terminal;
   const secondTerminal = { ...terminal, processId: Promise.resolve(12) };
   const vscode = {
     env: { appName: "VS Code" }, Uri: { file: (value: string) => ({ fsPath: value }) },
     commands: { registerCommand() { return disposable; } },
     workspace: { workspaceFolders: [{ uri: { scheme: "file", fsPath: root } }],
-      getConfiguration: () => ({ get: (key: string) => key === "enabled" || key === "cleanupStaleGoalDialogs" }),
+      getConfiguration: () => ({ get: (key: string, fallback: any) => key === "enabled" || key === "cleanupStaleGoalDialogs" ? true : ["staleGoalDialog","updatePicker"].includes(key) ? options.policy ?? fallback : fallback }),
       onDidChangeConfiguration: (fn: any) => { events.config = fn; return disposable; },
     },
-    window: { terminals: options.twoUnknown ? [terminal, secondTerminal] : [terminal], activeTerminal: terminal,
+    window: { terminals: options.twoUnknown ? [terminal, secondTerminal] : [originalShell], activeTerminal: originalShell,
+      createTerminal: () => terminal,
       createOutputChannel: () => ({ appendLine: (s: string) => messages.push(s), dispose() {} }),
       onDidStartTerminalShellExecution: (fn: any) => { events.start = fn; return disposable; },
       onDidEndTerminalShellExecution: (fn: any) => { events.end = fn; return disposable; },
       onDidCloseTerminal: (fn: any) => { events.close = fn; return disposable; },
       showWarningMessage: async (s: string) => { messages.push(s); },
-      showInformationMessage: async () => {},
+      showInformationMessage: async (s: string) => { messages.push(s); },
     },
   };
   const module = { exports: {} as any };
@@ -211,20 +263,42 @@ async function scenario(options: {
       await fs.writeFile(path.join(root, ".codex-switcher", "settings.json"), JSON.stringify({continue_interrupted_goals:false}));
     }
     module.exports.activate({ subscriptions: [], extensionPath: root });
-    const original = execution(((options.autoDiscover || options.twoUnknown) ? "codex" : `codex resume ${id}`) + (options.launchMode ? ` ${options.launchMode}` : ""));
-    if (!options.recovered) events.start({ terminal, execution: original, shellIntegration: terminal.shellIntegration });
+    const providerCommand = options.provider === "agy" ? `agy --conversation ${id}` : `claude --resume ${id}`;
+    const original = execution(options.provider ? options.unsupported ? options.provider + " --unsupported" : options.unresolved ? options.provider : providerCommand : ((options.autoDiscover || options.twoUnknown) ? "codex" : `codex resume ${id}`) + (options.launchMode ? ` ${options.launchMode}` : ""));
+    if (!options.recovered) events.start({ terminal: originalShell, execution: original, shellIntegration: terminal.shellIntegration });
     if (options.twoUnknown) events.start({ terminal: secondTerminal, execution: execution("codex"), shellIntegration: terminal.shellIntegration });
     if (options.autoDiscover && !options.ambiguous) await until(() => messages.some(s => s.includes("Automatically identified")));
     const bridge = path.join(root, ".codex-switcher", "ide-bridge");
     const requestPath = path.join(bridge, "requests", `${requestId}.json`);
     await fs.mkdir(path.dirname(requestPath), { recursive: true });
-    const request = { version: 2, requestId, tool: "codex", phase: "prepare", createdAtMs: Date.now() };
+    const request = { version: 2, requestId, tool: options.provider ?? "codex", phase: "prepare", createdAtMs: Date.now() };
+    const responsesDir = path.join(bridge, "responses");
+    if (options.retryWrite) await fs.writeFile(responsesDir, "temporarily unavailable");
     await fs.writeFile(requestPath, JSON.stringify(request));
     intervals.get(250)!();
-    const responsesDir = path.join(bridge, "responses");
+    if (options.retryWrite) {
+      await until(() => messages.some(message => message.includes("Bridge check failed")));
+      await fs.unlink(responsesDir);
+      intervals.get(250)!();
+    }
     await until(async () => (await fs.readdir(responsesDir).catch(() => [])).some(name => name.endsWith(".json")));
     const responseFile = (await fs.readdir(responsesDir)).find(name => name.endsWith(".json"))!;
     const response = JSON.parse(await fs.readFile(path.join(responsesDir, responseFile), "utf8"));
+    if (options.unresolved || options.unsupported) {
+      assert.equal(response.capturedSessions, 0);
+      assert.match(response.diagnostics[0], options.unsupported ? /unsupported/ : /conversation ID unknown/);
+      return;
+    }
+    if (options.interruptedBatch) {
+      // An earlier host claimed index zero and stopped before index one.
+      const orphan = "previous-host";
+      const orphanName = `${requestId}-${orphan}.json`;
+      const hash = require("node:crypto").createHash("sha256").update(orphanName).digest("hex").slice(0, 16);
+      await fs.writeFile(path.join(bridge, "claims", `${requestId}-${hash}-0.claim`), "");
+      await fs.writeFile(path.join(responsesDir, orphanName), JSON.stringify({...response, clientId: orphan,
+        sessions: [{...response.sessions[0], sessionId: requestId}, response.sessions[0]]}));
+      await fs.unlink(path.join(responsesDir, responseFile));
+    }
     if (options.twoUnknown) { assert.equal(response.sessions.length, 0); assert.equal(response.capturedSessions, 0); return; }
     if (options.ambiguous) {
       assert.equal(response.sessions.length, 0);
@@ -235,7 +309,8 @@ async function scenario(options: {
     assert.equal(JSON.stringify(response).includes("Finish existing task"), false, "bridge must not persist the goal objective");
     assert.equal(response.sessions[0].cwd, root);
     if (options.staleShellCwd) terminal.shellIntegration.cwd = {fsPath:root};
-    events.end({ terminal, execution: original });
+    events.end({ terminal: originalShell, execution: original });
+    if (options.repurposed) events.start({terminal: originalShell, execution: execution("make build"), shellIntegration: originalShell.shellIntegration});
     owners = [];
     goalChanges = options.beforeLaunch ?? {};
     if (options.disableBeforeReady) await fs.writeFile(path.join(root, ".codex-switcher", "settings.json"), JSON.stringify({continue_interrupted_goals:false}));
@@ -248,6 +323,11 @@ async function scenario(options: {
       await until(() => launches.length === 1);
       const outcomeFiles = () => fs.readdir(path.join(bridge, "outcomes")).catch(() => [] as string[]);
       await until(async () => (await outcomeFiles()).some(name => name.startsWith(requestId) && name.endsWith("-dispatched.json")));
+      if (options.provider) {
+        assert.deepEqual(launches[0], providerCommand.split(" "));
+        assert.deepEqual(sent, []);
+        return;
+      }
       assert.deepEqual(launches[0], ["codex", "resume", id, ...(options.launchMode?.split(" ") ?? [])]);
       if (options.exitStartup) {
         events.end({terminal,execution:resumed,exitCode:1});
@@ -259,6 +339,12 @@ async function scenario(options: {
       }
       if (options.updatePromptAtReady) {
         resumed!.push("Update available · 0.159.3 → 0.160.1\r\n1. Update now\r\n2. Skip\r\n3. Skip until next version\r\n");
+        if (options.policy) {
+          await until(() => messages.some(s => s.includes(options.policy === "ask" ? "Choose an option" : "Observed Codex update picker")));
+          await new Promise(resolve => setTimeout(resolve, 20));
+          assert.deepEqual(sent, []);
+          return;
+        }
         await until(() => sent.length === 1);
         assert.deepEqual(sent, ["1"]);
         assert.deepEqual(newlines, [false]);
@@ -278,6 +364,12 @@ async function scenario(options: {
         intervals.get(2000)!();
       }
       const eligibleCapture = ["active", "usageLimited"].includes(options.capturedStatus ?? "active");
+      if (options.policy && options.clearAtReady) {
+        if (options.policy === "ask") await until(() => messages.some(s => s.includes("Dismiss it in the terminal")));
+        await new Promise(resolve => setTimeout(resolve, 20));
+        assert.deepEqual(sent, []);
+        return;
+      }
       if (options.expectCleanup) {
         await until(() => sent.length === 1);
         assert.deepEqual(sent, ["\x1b"]);
@@ -345,3 +437,21 @@ test("two unlinked terminals sharing a directory are excluded from interruption"
 
 test("recovered terminals use session cwd when shell cwd is stale", () => scenario({autoDiscover:true,recovered:true,staleShellCwd:true}));
 test("a resumed command exiting during startup is reported as failure", () => scenario({exitStartup:true}));
+test("Claude terminal capture resumes the exact conversation after a successful switch", () => scenario({ provider: "claude" }));
+test("agy terminal capture resumes the exact conversation after a successful switch", () => scenario({ provider: "agy" }));
+test("a cancelled Claude switch sends no resume command", () => scenario({ provider: "claude", phase: "cancelled" }));
+
+
+test("a repurposed original shell remains open when Codex resumes", () => scenario({ repurposed: true }));
+test("a failed capture write is retried", () => scenario({ retryWrite: true }));
+test("a replacement host resumes only the untouched session in an interrupted batch", () => scenario({ interruptedBatch: true }));
+for (const provider of ["claude", "agy"] as const) {
+  test(provider + " never guesses a conversation even with just one visible terminal", () => scenario({ provider, unresolved: true }));
+  test(provider + " reports an unsupported launch", () => scenario({ provider, unsupported: true }));
+}
+
+
+for (const policy of ["off","ask"] as const) {
+  test("update picker honors " + policy, () => scenario({policy, updatePromptAtReady: true}));
+  test("stale goal cleanup honors " + policy, () => scenario({policy, readyText:fullDialog, clearAtReady:true}));
+}

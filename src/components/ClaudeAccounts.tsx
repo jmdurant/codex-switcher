@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ClaudeState, ClaudeUsage } from "../types";
-import { invokeBackend, openExternalUrl } from "../lib/platform";
+import { invokeBackend, isTauriRuntime, openExternalUrl } from "../lib/platform";
+import { useProviderAutoSwitch } from "../hooks/useProviderAutoSwitch";
+import { ProviderResumePending, useProviderIdeResume, type ProviderSwitchOutcome } from "../hooks/useProviderIdeResume";
+import { useProviderTrayAction } from "../hooks/useProviderTrayAction";
 
 function message(error: unknown): string { return error instanceof Error ? error.message : String(error); }
 
@@ -27,7 +30,10 @@ export function ClaudeUsageView({ usage }: { usage: ClaudeUsage }) {
   </div>;
 }
 
-export function ClaudeAccounts() {
+export function ClaudeAccounts({ autoEnabled, onAutoStatus }: {
+  autoEnabled: boolean;
+  onAutoStatus: (result: { checking: boolean; status: string | null }) => void;
+}) {
   const [state, setState] = useState<ClaudeState | null>(null);
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
@@ -46,6 +52,34 @@ export function ClaudeAccounts() {
       if (id === request.current) setError(message(error));
     } finally { if (id === request.current) setLoading(false); }
   }, []);
+  const desktop = isTauriRuntime();
+  const guidedSignIn = desktop;
+  const refreshTray = () => {
+    if (desktop) void invokeBackend("refresh_claude_tray").catch(() => undefined);
+  };
+  const ideResume = useProviderIdeResume("claude");
+  const auto = useProviderAutoSwitch(
+    autoEnabled,
+    desktop && state?.usage_tracking_enabled === true && state.accounts.length >= 2,
+    busy || removeId !== null || ideResume.pendingManual,
+    async () => {
+      working.current = true;
+      try {
+        const result = await ideResume.run("auto", async () => {
+          const outcome = await invokeBackend<ProviderSwitchOutcome>("auto_switch_claude_account");
+          if (outcome.state === "switched") refreshTray();
+          return outcome;
+        });
+        await load();
+        return result;
+      } finally {
+        working.current = false;
+      }
+    },
+  );
+  useEffect(() => {
+    onAutoStatus({ checking: auto.checking, status: auto.status });
+  }, [auto.checking, auto.status, onAutoStatus]);
   useEffect(() => {
     void load();
     const timer = window.setInterval(() => { if (!working.current) void load(); }, 60_000);
@@ -57,15 +91,38 @@ export function ClaudeAccounts() {
     working.current = true;
     request.current += 1;
     setBusy(true); setError(null); setNotice(null);
+    const addingAccount = command === "add_provider_account";
+    if (addingAccount) setNotice("Complete Claude sign-in in the terminal that opens. The app will save the login when sign-in finishes.");
     try {
-      await invokeBackend(command, args);
+      if (command === "switch_claude_account") {
+        success = await ideResume.run(String(args.accountId), async () => {
+          await invokeBackend(command, args);
+          return { state: "switched", message: success };
+        });
+      } else {
+        if (ideResume.pendingManual) await ideResume.cancel();
+        await invokeBackend(command, args);
+      }
       if (command === "capture_claude_account") setName("");
       setRemoveId(null);
       await load();
+      refreshTray();
       setNotice(success);
-    } catch (error) { setError(message(error)); }
+    } catch (error) {
+      if (addingAccount) {
+        await load();
+        setNotice(null);
+      }
+      if (error instanceof ProviderResumePending) setNotice(error.message);
+      else setError(message(error));
+    }
     finally { working.current = false; setBusy(false); }
   };
+
+  const switchAccount = (id: string) => void run("switch_claude_account", { accountId: id }, "Claude credentials saved and checked. Start Claude Code to use this account.");
+  useProviderTrayAction("claude", "claude-heading", (id) => {
+    if (state?.accounts.some((account) => account.id === id && !account.needs_login)) switchAccount(id);
+  }, load);
 
   const button = "rounded-lg border border-gray-300 px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-100 disabled:opacity-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-gray-800";
   return <section className="mt-8 border-t border-gray-200 pt-6 dark:border-gray-800" aria-labelledby="claude-heading">
@@ -77,20 +134,22 @@ export function ClaudeAccounts() {
         </p>
       </div>
       <form className="flex flex-wrap gap-2" onSubmit={(event) => { event.preventDefault(); void run("capture_claude_account", { name: name.trim() }, "Claude login captured. Capturing the same account updates its saved login."); }}>
-        <input aria-label="Claude account name" placeholder="Account name (optional)" value={name} onChange={(e) => setName(e.target.value)} disabled={busy}
+        <input aria-label="Claude account name" placeholder="Account name (optional)" value={name} onChange={(e) => setName(e.target.value)} disabled={busy || auto.checking}
           className="min-w-0 rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100" />
-        <button type="submit" disabled={busy} className={button}>{busy ? "Working…" : "Capture Session"}</button>
+        <button type="submit" disabled={busy || auto.checking} className={button}>{busy ? "Working…" : "Capture Session"}</button>
+        {guidedSignIn && <button type="button" disabled={busy || auto.checking} className={button}
+          onClick={() => void run("add_provider_account", { provider: "claude" }, "Claude account added.")}>Add Claude account</button>}
       </form>
     </div>
     <div className="mt-4 rounded-xl border border-gray-200 bg-white p-5 dark:border-gray-700 dark:bg-gray-900">
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <div>
           <h3 className="text-sm font-semibold text-gray-900 dark:text-gray-100">Subscription usage</h3>
-          <p className="mt-1 text-xs text-gray-500">Saved login: {state?.current_email ?? "No subscription login found"}</p>
+          <p className="mt-1 text-xs text-gray-500">Current CLI login: {state?.current_email ?? "No subscription login found"}</p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <button disabled={busy || loading} className={button} onClick={() => void load()}>Refresh</button>
-          <button disabled={busy || !state} className={button} onClick={() => void run("set_claude_usage_tracking", { enabled: !state?.usage_tracking_enabled }, state?.usage_tracking_enabled ? "Usage tracking disabled; your previous status line was restored." : "Usage tracking enabled. Restart Claude Code and send a message to report usage.")}>
+          <button disabled={busy || loading || auto.checking} className={button} onClick={() => void load()}>Refresh</button>
+          <button disabled={busy || !state || auto.checking} className={button} onClick={() => void run("set_claude_usage_tracking", { enabled: !state?.usage_tracking_enabled }, state?.usage_tracking_enabled ? "Usage tracking disabled; your previous status line was restored." : "Usage tracking enabled. Restart Claude Code and send a message to report usage.")}>
             {state?.usage_tracking_enabled ? "Disable usage tracking" : "Enable usage tracking"}
           </button>
           <button className={button} onClick={() => void openExternalUrl("https://claude.ai/settings/usage").catch((e) => setError(message(e)))}>Open Claude usage</button>
@@ -117,8 +176,8 @@ export function ClaudeAccounts() {
           {account.needs_login && <p className="mt-1 text-xs text-amber-600">Sign in and capture again to renew this login.</p>}
         </div>
         <div className="flex gap-2">
-          <button className={button} disabled={busy || account.needs_login} onClick={() => void run("switch_claude_account", { accountId: account.id }, "Claude credentials saved and checked. Start Claude Code to use this account.")}>Switch</button>
-          <button className={button} disabled={busy} onClick={() => {
+          <button className={button} disabled={busy || auto.checking || account.needs_login} onClick={() => switchAccount(account.id)}>Switch</button>
+          <button className={button} disabled={busy || auto.checking} onClick={() => {
             if (removeId !== account.id) { setRemoveId(account.id); return; }
             void run("delete_claude_account", { accountId: account.id }, "Saved account removed. Your Claude login is unchanged.");
           }}>{removeId === account.id ? "Confirm remove" : "Remove"}</button>

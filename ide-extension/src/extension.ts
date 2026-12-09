@@ -1,69 +1,26 @@
+import { effectiveMode, matchTurn, matches } from "./recovery";
+import { registerRecoveryControls, ask, clearRecovery, explain, mode, rules } from "./recoveryControls";
+import { PROTOCOL_VERSION, processBridgeRequests, type IdeKind, type BridgeRequest, type CapturedSession, type BridgeResponse, type ClientHeartbeat, readJson, writeJson, reserveResponse, claimSession } from "./resumeBridge";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as vscode from "vscode";
 
-import { classifyCommand, isLastResumeCommand, resumeInvocation, sessionIdFromCommand, yoloFromCommand, launchFromCommand, launchFromArgs, hasShellSafeArguments, type ResumeLaunch, type ResumeTool } from "./session";
+import { classifyCommand, isLastResumeCommand, resumeInvocation, RESUME_TOOLS, sessionIdFromCommand, yoloFromCommand, launchFromCommand, launchFromArgs, hasShellSafeArguments, type ResumeLaunch, type ResumeTool } from "./session";
 import { CodexReader } from "./codexRpc";
-import { discoverSessions, discoverUnixCodexProcesses, ownerForTerminal } from "./sessionDiscovery";
+import { claudeSessionForTerminal, discoverSessions, discoverUnixCodexProcesses, ownerForTerminal } from "./sessionDiscovery";
 import { identifyAutomaticSession } from "./automaticSession";
 import { redrawTerminal } from "./terminalRedraw";
 import { readTerminalBuffer, startTerminalObservation, observeTerminalOutput, resizeTerminalBuffer, resetTerminalBuffer } from "./terminalBuffer";
 import { GoalDialogCleanup } from "./goalDialogCleanup";
 import { GoalContinuationPreference } from "./goalPreference";
-import { RetryLedger, RetryPrompt, NetworkResumePrompt, CodexUpdatePrompt, overloaded, networkPermissionRevoked, retryDelay, goalKey } from "./capacityRetry";
-import { SESSION_ID, canContinueGoal, captureGoal, fingerprint, goalReadyAction, sessionIdFromStatus, type GoalCapture } from "./goal";
+import { RetryLedger, RetryPrompt, NetworkResumePrompt, CodexUpdatePrompt, type RetryTurn, retryDelay, goalKey } from "./capacityRetry";
+import { cleanTerminalText, SESSION_ID, canContinueGoal, captureGoal, fingerprint, goalReadyAction, sessionIdFromStatus, type GoalCapture } from "./goal";
 
-const PROTOCOL_VERSION = 2;
 const POLL_INTERVAL_MS = 250;
 const HEARTBEAT_INTERVAL_MS = 2_000;
 const CLIENT_MAX_AGE_MS = 6_000;
-
-type IdeKind = "vscode" | "antigravity";
-
-interface BridgeRequest {
-  version: number;
-  requestId: string;
-  tool: ResumeTool;
-  phase: "prepare" | "ready" | "cancelled";
-  createdAtMs: number;
-  completedAtMs?: number | null;
-}
-
-interface CapturedSession {
-  launch?: ResumeLaunch;
-  yolo?: boolean;
-  tool: ResumeTool;
-  cwd: string;
-  terminalName: string;
-  terminalProcessId?: number;
-  sessionId?: string;
-  resumeLast?: boolean;
-  goal?: GoalCapture;
-}
-
-interface BridgeResponse {
-  version: number;
-  requestId: string;
-  clientId: string;
-  ideKind: IdeKind;
-  ideProcessId: number;
-  createdAtMs: number;
-  capturedSessions: number;
-  sessions: CapturedSession[];
-  workspaceFolders: string[];
-}
-
-interface ClientHeartbeat {
-  version: number;
-  clientId: string;
-  ideKind: IdeKind;
-  ideProcessId: number;
-  updatedAtMs: number;
-  activeTools: ResumeTool[];
-  workspaceFolders: string[];
-}
 
 interface ActiveExecution {
   launch?: ResumeLaunch;
@@ -77,6 +34,7 @@ interface ActiveExecution {
   sessionId?: string;
   discovered?: boolean;
   outputRevision?: number;
+  recentText?: string;
   retryPrompt?: RetryPrompt;
   networkResumePrompt?: NetworkResumePrompt;
   updatePrompt?: CodexUpdatePrompt;
@@ -86,6 +44,7 @@ interface ActiveExecution {
 
 let bridgeRoot = "";
 let clientId = "";
+let extensionVersion: string | undefined;
 let ideKind: IdeKind = "vscode";
 let output: vscode.OutputChannel;
 let pollTimer: NodeJS.Timeout | undefined;
@@ -112,8 +71,9 @@ const updateChecks = new Set<vscode.Terminal>();
 const updateResumes = new Map<vscode.Terminal, { execution: vscode.TerminalShellExecution; session: CapturedSession }>();
 let networkResumePolling = false;
 
-function retryMode(): string {
-  return enabled() ? vscode.workspace.getConfiguration("aiAccountSwitcherResume").get<string>("capacityRetry", "automatic") : "off";
+function turnMode(turn: RetryTurn | null, action: "capacityRetry" | "networkGoal") {
+  const match = matchTurn(turn, rules());
+  return match?.action === action ? effectiveMode(mode(action), match.mode) : "off";
 }
 function cancelRetries(): void {
   retryGeneration++;
@@ -122,7 +82,7 @@ function cancelRetries(): void {
   for (const active of activeExecutions.values()) active.retryPrompt?.invalidate();
 }
 async function pollNetworkGoalResumes(): Promise<void> {
-  if (networkResumePolling || stopped || !continueGoals()) return;
+  if (networkResumePolling || stopped || !continueGoals() || mode("networkGoal") === "off") return;
   networkResumePolling = true;
   const generation = retryGeneration;
   const ledger = new RetryLedger(path.join(bridgeRoot, "network-goal-resumes"));
@@ -139,7 +99,7 @@ async function pollNetworkGoalResumes(): Promise<void> {
     try {
       const turn = await codexReader.latestTurn(session, active.cwd);
       if (!valid()) return;
-      if (!networkPermissionRevoked(turn) || !Number.isFinite(turn.completedAt) ||
+      if (!turn || turnMode(turn, "networkGoal") === "off" || !Number.isFinite(turn.completedAt) ||
           Date.now() - turn.completedAt! * 1000 > 15 * 60000 || turn.completedAt! * 1000 > Date.now() + 5000 ||
           prompt.observedAt < turn.completedAt! * 1000) { networkResumePending.delete(terminal); continue; }
       const goal = await codexReader.readGoal(session, active.cwd);
@@ -148,6 +108,10 @@ async function pollNetworkGoalResumes(): Promise<void> {
       // already displaying the same Resume goal choice as for a paused goal.
       const key = goal && ["paused", "blocked"].includes(goal.status) ? goalKey(goal) : undefined;
       if (!key) { networkResumePending.delete(terminal); continue; }
+      if (turnMode(turn, "networkGoal") === "ask") {
+        ask(terminal, "networkGoal", turn.id, "Network interruption matched. Inspect this terminal to resume the goal.");
+        continue;
+      }
       let pending = networkResumePending.get(terminal);
       if (!pending || pending.turn !== turn.id || pending.goal !== key || pending.revision !== prompt.revision || pending.action !== action) {
         pending = { turn: turn.id, due: Date.now() + 15000, goal: key, revision: prompt.revision, action };
@@ -158,7 +122,7 @@ async function pollNetworkGoalResumes(): Promise<void> {
       const revision = prompt.revision;
       const latest = await codexReader.latestTurn(session, active.cwd);
       const currentGoal = await codexReader.readGoal(session, active.cwd);
-      if (!valid() || prompt.revision !== revision || latest?.id !== pending.turn || !networkPermissionRevoked(latest) ||
+      if (!valid() || prompt.revision !== revision || latest?.id !== pending.turn || turnMode(latest, "networkGoal") !== "automatic" ||
           !currentGoal || !["paused", "blocked"].includes(currentGoal.status) || goalKey(currentGoal) !== pending.goal) { networkResumePending.delete(terminal); continue; }
       const captured = pendingGoals.get(terminal);
       if (captured && (!captured.goal || captured.goal.fingerprint !== fingerprint(currentGoal) ||
@@ -170,6 +134,7 @@ async function pollNetworkGoalResumes(): Promise<void> {
       networkResumePending.delete(terminal);
       if (!claimed) { output.appendLine(`Network goal resume already handled or retry limit reached for ${session}.`); continue; }
       if (!valid() || prompt.revision !== revision) continue;
+      explain(terminal, "Network goal recovery requested after verifying the failed turn and goal.");
       prompt.invalidate();
       clearPendingGoal(terminal);
       terminal.sendText(action === "confirm" ? "" : "/goal resume", true);
@@ -181,6 +146,7 @@ async function pollNetworkGoalResumes(): Promise<void> {
   } finally { networkResumePolling = false; }
 }
 async function offerRetry(terminal: vscode.Terminal, active: ActiveExecution, turn: string, reason: string): Promise<void> {
+  explain(terminal, reason);
   const key = `${active.sessionId}:${turn}`;
   if (retryNotified.has(key)) return;
   retryNotified.add(key);
@@ -193,7 +159,7 @@ async function offerRetry(terminal: vscode.Terminal, active: ActiveExecution, tu
   }).then(undefined, () => {});
 }
 async function pollCapacityRetries(): Promise<void> {
-  if (retryPolling || stopped || !["ask", "automatic"].includes(retryMode()) || Date.now() < retryBlockedUntil) return;
+  if (retryPolling || stopped || mode("capacityRetry") === "off" || Date.now() < retryBlockedUntil) return;
   retryPolling = true;
   const generation = retryGeneration;
   const ledger = new RetryLedger(path.join(bridgeRoot, "capacity-retries"));
@@ -218,15 +184,17 @@ async function pollCapacityRetries(): Promise<void> {
           continue;
         }
       }
-      if (!overloaded(turn) || !Number.isFinite(turn.completedAt) || Date.now() - turn.completedAt! * 1000 > 15 * 60000 || turn.completedAt! * 1000 > Date.now() + 5000) { retryPending.delete(terminal); continue; }
+      if (!turn || turnMode(turn, "capacityRetry") === "off" || !Number.isFinite(turn.completedAt) || Date.now() - turn.completedAt! * 1000 > 15 * 60000 || turn.completedAt! * 1000 > Date.now() + 5000) { retryPending.delete(terminal); continue; }
       const currentGoal = await codexReader.readGoal(session, active.cwd);
       if (!valid()) return;
       const key = goalKey(currentGoal);
       const prompt = active.retryPrompt;
-      const deliverable = () => retryMode() === "automatic" && !!active.execution && !!prompt?.observedAt && prompt.observedAt >= turn.completedAt! * 1000 && key !== undefined;
+      const deliverable = () => turnMode(turn, "capacityRetry") === "automatic" && vscode.window.activeTerminal !== terminal && !!active.execution && !!prompt?.observedAt && prompt.observedAt >= turn.completedAt! * 1000 && key !== undefined;
       if (!deliverable()) {
         retryPending.delete(terminal);
-        await offerRetry(terminal, active, turn.id, "Retry manually when ready; use Copy continue to focus its terminal.");
+        await offerRetry(terminal, active, turn.id, turnMode(turn, "capacityRetry") === "ask" ? "Capacity retry is set to Ask." :
+          vscode.window.activeTerminal === terminal ? "Capacity retry requires a background terminal." :
+          key === undefined ? "Goal state or budget prevents automatic retry." : "A fresh empty Codex prompt was not verified.");
         continue;
       }
       let pending = retryPending.get(terminal);
@@ -236,19 +204,21 @@ async function pollCapacityRetries(): Promise<void> {
         if (count >= 5) { await offerRetry(terminal, active, turn.id, "Automatic retry limit reached (five per hour)."); continue; }
         pending = { turn: turn.id, due: Date.now() + retryDelay(count), goal: key!, generation };
         retryPending.set(terminal, pending);
+        explain(terminal, "Capacity retry scheduled. Waiting for the retry delay.");
         output.appendLine(`Capacity retry scheduled in ${Math.ceil((pending.due - Date.now()) / 1000)} seconds for ${session}.`);
       }
       if (Date.now() < pending.due) continue;
       const revision = prompt!.revision;
       const latest = await codexReader.latestTurn(session, active.cwd);
       const goal = await codexReader.readGoal(session, active.cwd);
-      if (!valid() || !deliverable() || latest?.id !== turn.id || !overloaded(latest) || goalKey(goal) !== pending.goal || prompt!.revision !== revision) { retryPending.delete(terminal); continue; }
+      if (!valid() || !deliverable() || latest?.id !== turn.id || turnMode(latest, "capacityRetry") !== "automatic" || goalKey(goal) !== pending.goal || prompt!.revision !== revision) { retryPending.delete(terminal); continue; }
       const claimed = await ledger.claim(session, turn.id);
       retryPending.delete(terminal);
       if (!claimed) { await offerRetry(terminal, active, turn.id, "Retry already claimed or automatic retry limit reached."); continue; }
       // No await between final live checks and fixed input. Uncertain claims are never resent.
       if (!valid() || !deliverable() || prompt!.revision !== revision) continue;
       prompt!.invalidate();
+      explain(terminal, "Sent one capacity retry for the verified failed turn.");
       terminal.sendText("continue", true);
       retrySent.set(session, { turn: turn.id, at: Date.now(), warned: false });
       output.appendLine(`Sent one capacity retry for ${session}, failed turn ${turn.id}. Awaiting a new turn; this turn cannot be sent again.`);
@@ -332,7 +302,7 @@ const dialogCleaners = new Map<vscode.Terminal, GoalDialogCleanup>();
 const cleanupLaunches = new Map<vscode.Terminal, { sessionId: string; fingerprint?: string }>();
 
 function cleanupDialogs(): boolean {
-  return enabled() && vscode.workspace.getConfiguration("aiAccountSwitcherResume").get<boolean>("cleanupStaleGoalDialogs", true);
+  return mode("staleGoalDialog") !== "off";
 }
 function clearDialogCleaner(terminal: vscode.Terminal): void {
   dialogCleaners.get(terminal)?.dispose();
@@ -361,6 +331,17 @@ async function observeExecution(terminal: vscode.Terminal, active: ActiveExecuti
   try {
     for await (const chunk of active.execution.read()) {
       if (activeExecutions.get(terminal) !== active) return;
+      if (active.tool !== "codex") {
+        if (!enabled()) { active.recentText = undefined; continue; }
+        const previous = active.recentText ?? "";
+        active.recentText = (previous + cleanTerminalText(chunk)).slice(-4096);
+        for (const rule of rules()) {
+          if (rule.provider === active.tool && rule.mode === "ask" && matches(active.recentText, rule.message)) {
+            ask(terminal, "notify:" + rule.message, "observed", `Custom ${active.tool} message detected. Inspect the terminal.`);
+          }
+        }
+        continue;
+      }
       observeTerminalOutput(terminal, chunk);
       const revision = active.outputRevision = (active.outputRevision ?? 0) + 1;
       dialogCleaners.get(terminal)?.observe(chunk);
@@ -419,9 +400,10 @@ async function observeExecution(terminal: vscode.Terminal, active: ActiveExecuti
       let eligible = !!goal && canContinueGoal(pending.goal, goal, pending.allowBlockedNetworkGoal);
       if (eligible && goal?.status === "blocked") {
         const turn = await within(codexReader.latestTurn(pending.sessionId, active.cwd), 3000);
-        eligible = !!turn && networkPermissionRevoked(turn) && Number.isFinite(turn.completedAt) &&
+        eligible = !!turn && turnMode(turn, "networkGoal") === "automatic" && Number.isFinite(turn.completedAt) &&
           Date.now() - turn.completedAt! * 1000 < 15 * 60000;
       }
+      if (active.outputRevision !== revision || pendingGoals.get(terminal) !== pending || !continueGoals() || activeExecutions.get(terminal) !== active) { pending.checking = false; return; }
       if (!eligible) {
         clearPendingGoal(terminal);
         output.appendLine("Goal continuation skipped: state, identity, or budget could not be verified.");
@@ -447,14 +429,21 @@ async function acceptVerifiedCodexUpdate(terminal: vscode.Terminal, active: Acti
   const sessionId = active.sessionId;
   const prompt = active.updatePrompt;
   if (!active.execution || !sessionId || !prompt?.observedAt || updateChecks.has(terminal) || updatingSessions.has(sessionId)) return;
+  const policy = mode("updatePicker");
+  if (policy === "off") { explain(terminal, "Codex update picker detected. Update handling is off."); return; }
+  if (policy === "ask") {
+    ask(terminal, "updatePicker", sessionId, "Codex offers an update. Choose an option in the terminal.");
+    return;
+  }
+  const generation = retryGeneration;
   updateChecks.add(terminal);
   const revision = prompt.revision;
   try {
     if (!await codexReader.isInteractiveSession(sessionId, active.cwd)) return;
-    if (stopped || !enabled() || activeExecutions.get(terminal) !== active ||
+    if (stopped || generation !== retryGeneration || mode("updatePicker") !== "automatic" || activeExecutions.get(terminal) !== active ||
         active.sessionId !== sessionId || prompt.revision !== revision || !prompt.observedAt) return;
     const goal = await codexReader.readGoal(sessionId, active.cwd).catch(() => null);
-    if (stopped || !enabled() || activeExecutions.get(terminal) !== active ||
+    if (stopped || generation !== retryGeneration || mode("updatePicker") !== "automatic" || activeExecutions.get(terminal) !== active ||
         active.sessionId !== sessionId || prompt.revision !== revision || !prompt.observedAt) return;
     updatingSessions.add(sessionId);
     updateResumes.set(terminal, { execution: active.execution, session: {
@@ -462,6 +451,7 @@ async function acceptVerifiedCodexUpdate(terminal: vscode.Terminal, active: Acti
       terminalName: terminal.name, terminalProcessId: active.terminalProcessId,
       goal: captureGoal(goal),
     } });
+    explain(terminal, "Verified Codex update selected. The conversation will reopen after the updater exits.");
     prompt.invalidate();
     terminal.sendText("1", false);
     output.appendLine(`Selected Codex Update now for verified session ${sessionId}; will resume it after the updater exits.`);
@@ -656,25 +646,6 @@ function workspaceFolders(): string[] {
     .map((folder) => path.normalize(folder.uri.fsPath));
 }
 
-async function writeJson(filePath: string, value: unknown): Promise<void> {
-  await fs.mkdir(path.dirname(filePath), { recursive: true });
-  const temporary = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
-  await fs.writeFile(temporary, JSON.stringify(value), { encoding: "utf8", mode: 0o600 });
-  try {
-    await fs.rename(temporary, filePath);
-  } finally {
-    await fs.rm(temporary, { force: true });
-  }
-}
-
-async function readJson<T>(filePath: string): Promise<T | undefined> {
-  try {
-    return JSON.parse(await fs.readFile(filePath, "utf8")) as T;
-  } catch {
-    return undefined;
-  }
-}
-
 async function writeHeartbeat(): Promise<void> {
   if (!enabled()) {
     if (bridgeRoot && clientId) {
@@ -684,6 +655,7 @@ async function writeHeartbeat(): Promise<void> {
   }
   const activeTools = [...new Set([...activeExecutions.values()].map((entry) => entry.tool))];
   const heartbeat: ClientHeartbeat = {
+    extensionVersion,
     version: PROTOCOL_VERSION,
     clientId,
     ideKind,
@@ -702,10 +674,10 @@ function queueHeartbeat(): void {
 }
 
 async function captureRequest(request: BridgeRequest): Promise<void> {
+  retryBlockedUntil = Math.max(retryBlockedUntil, Date.now() + 10000);
   if (acknowledgedRequests.has(request.requestId)) return;
   retryBlockedUntil = Date.now() + 2 * 60000;
   cancelRetries();
-  acknowledgedRequests.add(request.requestId);
 
   // A switch can arrive before periodic discovery completes. Run a fresh,
   // diagnostic pass after any in-flight pass so a zero-capture response says
@@ -716,12 +688,19 @@ async function captureRequest(request: BridgeRequest): Promise<void> {
   }
 
   const sessions: CapturedSession[] = [];
+  const diagnostics: string[] = [];
+  const skipped = (message: string) => { diagnostics.push(message); output.appendLine(message); };
   const reads: Promise<void>[] = [];
   const seen = new Set<string>();
   for (const [terminal, active] of activeExecutions) {
     if (active.tool !== request.tool) continue;
-    if (active.launchError) { output.appendLine(`Cannot capture ${terminal.name}: ${active.launchError}`); continue; }
-    const identity = active.sessionId ?? `terminal:${active.terminalProcessId ?? vscode.window.terminals.indexOf(terminal)}`;
+    if (active.launchError) { skipped(`Cannot capture ${terminal.name}: ${active.launchError}`); continue; }
+    const terminalPid = active.terminalProcessId ?? await terminal.processId;
+    const sessionId = active.tool === "claude" && terminalPid
+      ? await claudeSessionForTerminal(process.env.CLAUDE_CONFIG_DIR ?? path.join(os.homedir(), ".claude"), terminalPid, active.cwd) ?? active.sessionId
+      : active.sessionId;
+    if (activeExecutions.get(terminal) !== active) continue;
+    const identity = sessionId ?? `terminal:${terminalPid ?? vscode.window.terminals.indexOf(terminal)}`;
     const key = `${active.tool}:${identity}`;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -729,13 +708,16 @@ async function captureRequest(request: BridgeRequest): Promise<void> {
       tool: active.tool,
       cwd: active.cwd,
       terminalName: terminal.name,
-      terminalProcessId: active.terminalProcessId,
-      sessionId: active.sessionId,
+      terminalProcessId: terminalPid,
+      sessionId,
       yolo: active.yolo,
       launch: active.launch,
     };
-    if (active.tool === "codex" && !session.sessionId) {
-      output.appendLine(`Cannot capture ${terminal.name}: run /status in this Codex terminal or use AI Account Switcher: Link Codex Session, then retry.`);
+    if (!session.sessionId) {
+      const hint = active.tool === "codex"
+        ? "Run /status or use Link Codex Session, then retry."
+        : "Choose the conversation manually after switching.";
+      skipped(`Cannot capture ${terminal.name}: conversation ID unknown. ${hint}`);
       continue;
     }
     sessions.push(session);
@@ -749,8 +731,9 @@ async function captureRequest(request: BridgeRequest): Promise<void> {
       output.appendLine(`Goal capture disabled by desktop setting for ${active.sessionId}.`);
     }
   }
-  await Promise.all(reads); // Bounded below the switcher's 1.5 second prepare timeout.
-
+  await Promise.all(reads);
+  const responseName = `${request.requestId}-${clientId}.json`;
+  if (!await reserveResponse(bridgeRoot, responseName)) throw new Error("Response already claimed by a previous companion.");
   const response: BridgeResponse = {
     version: PROTOCOL_VERSION,
     requestId: request.requestId,
@@ -760,12 +743,14 @@ async function captureRequest(request: BridgeRequest): Promise<void> {
     createdAtMs: Date.now(),
     capturedSessions: sessions.length,
     sessions,
+    diagnostics,
     workspaceFolders: workspaceFolders(),
   };
   await writeJson(
-    path.join(bridgeRoot, "responses", `${request.requestId}-${clientId}.json`),
+    path.join(bridgeRoot, "responses", responseName),
     response,
   );
+  acknowledgedRequests.add(request.requestId);
   output.appendLine(
     `Captured ${sessions.length} ${request.tool} terminal session(s) for ${request.requestId}.`,
   );
@@ -773,14 +758,9 @@ async function captureRequest(request: BridgeRequest): Promise<void> {
 
 function compatibleWorkspace(response: BridgeResponse): boolean {
   if (response.clientId === clientId) return true;
-  const current = workspaceFolders().map((folder) => folder.toLowerCase());
-  const previous = response.workspaceFolders.map((folder) => path.normalize(folder).toLowerCase());
-  if (current.length === 0 || previous.length === 0) {
-    return response.sessions.some((session) =>
-      current.some((folder) => path.normalize(session.cwd).toLowerCase().startsWith(folder)),
-    );
-  }
-  return current.some((folder) => previous.includes(folder));
+  const canonical = (folder: string) => process.platform === "win32" ? path.normalize(folder).toLowerCase() : path.normalize(folder);
+  const current = workspaceFolders().map(canonical);
+  return response.workspaceFolders.some(folder => current.includes(canonical(folder)));
 }
 
 async function originalClientIsStale(response: BridgeResponse): Promise<boolean> {
@@ -789,31 +769,6 @@ async function originalClientIsStale(response: BridgeResponse): Promise<boolean>
     path.join(bridgeRoot, "clients", `${response.clientId}.json`),
   );
   return !heartbeat || Date.now() - heartbeat.updatedAtMs > CLIENT_MAX_AGE_MS;
-}
-
-async function claimResponse(responseFile: string, response: BridgeResponse): Promise<boolean> {
-  if (response.ideKind !== ideKind || !compatibleWorkspace(response)) return false;
-  if (response.clientId !== clientId && !(await originalClientIsStale(response))) return false;
-
-  const claimPath = path.join(bridgeRoot, "claims", path.basename(responseFile));
-  try {
-    await fs.mkdir(path.dirname(claimPath), { recursive: true });
-    const handle = await fs.open(claimPath, "wx", 0o600);
-    await handle.writeFile(clientId, "utf8");
-    await handle.close();
-    return true;
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    return code === "EEXIST" && (await fs.readFile(claimPath, "utf8").catch(() => "")) === clientId;
-  }
-}
-
-async function terminalByProcessId(processId: number | undefined): Promise<vscode.Terminal | undefined> {
-  if (!processId) return undefined;
-  for (const terminal of vscode.window.terminals) {
-    if ((await terminal.processId) === processId) return terminal;
-  }
-  return undefined;
 }
 
 async function waitUntilIdle(terminal: vscode.Terminal): Promise<void> {
@@ -845,7 +800,7 @@ async function executeResume(terminal: vscode.Terminal, session: CapturedSession
   }
   const invocation = resumeInvocation(session.tool, session.sessionId, session.yolo, launch);
   const integrationDeadline = Date.now() + 5000;
-  while (!terminal.shellIntegration && !hasShellSafeArguments(invocation) && Date.now() < integrationDeadline) {
+  while (!terminal.shellIntegration && Date.now() < integrationDeadline) {
     await new Promise(resolve => setTimeout(resolve, 100));
   }
   if (!terminal.shellIntegration && !hasShellSafeArguments(invocation)) {
@@ -862,36 +817,22 @@ async function executeResume(terminal: vscode.Terminal, session: CapturedSession
 }
 
 async function resumeSession(session: CapturedSession, outcomeBase?: string): Promise<void> {
-  if (!["codex", "agy"].includes(session.tool) || !path.isAbsolute(session.cwd) || (session.sessionId !== undefined && !SESSION_ID.test(session.sessionId))) throw new Error("Invalid captured session.");
-  if (session.tool === "codex" && continueGoals() && !session.sessionId) {
-    throw new Error("Exact Codex session is unknown. Use Link Codex Session in the command palette; automatic goal continuation never uses --last.");
-  }
-  let terminal = await terminalByProcessId(session.terminalProcessId);
-  // A forcibly stopped TUI can leave mouse-reporting and alternate-screen
-  // modes enabled on its PTY. Reusing that terminal makes the shell print
-  // fragments such as `35;53;7M` instead of starting a clean Codex TUI.
-  // Dispose the captured terminal and resume in a fresh integrated terminal.
-  if (terminal && typeof terminal.dispose === "function" && typeof vscode.window.createTerminal === "function") {
-    try { terminal.dispose(); } catch { /* the shell may already be gone */ }
-    terminal = undefined;
-  }
-  const shellCwd = terminal?.shellIntegration?.cwd?.fsPath;
-  if (shellCwd && path.normalize(shellCwd) !== path.normalize(session.cwd)) terminal = undefined;
-  if (!terminal) {
-    terminal = vscode.window.createTerminal({
-      name: `${session.tool === "codex" ? "Codex" : "agy"} (resumed)`,
-      cwd: vscode.Uri.file(session.cwd),
-      isTransient: true,
-    });
-    await new Promise((resolve) => setTimeout(resolve, 750));
-  }
+  if (!RESUME_TOOLS.includes(session.tool) || !path.isAbsolute(session.cwd) || (session.sessionId !== undefined && !SESSION_ID.test(session.sessionId))) throw new Error("Invalid captured session.");
+  if (!session.sessionId) throw new Error("Conversation ID unknown. Choose the conversation manually.");
+  // A shell PID survives command changes. Leave the original shell under the
+  // user's control, including any new command started since capture.
+  const terminal = vscode.window.createTerminal({
+    name: `${session.tool === "claude" ? "Claude Code" : session.tool === "codex" ? "Codex" : "agy"} (resumed)`,
+    cwd: vscode.Uri.file(session.cwd),
+    isTransient: true,
+  });
   await waitUntilIdle(terminal);
   if (session.tool === "codex" && session.sessionId && session.goal && continueGoals()) {
     const goal = await within(codexReader.readGoal(session.sessionId, session.cwd), 4000);
     let eligible = goal !== undefined && canContinueGoal(session.goal, goal);
     if (!eligible && goal?.status === "blocked" && canContinueGoal(session.goal, goal, true)) {
       const turn = await within(codexReader.latestTurn(session.sessionId, session.cwd), 4000);
-      eligible = !!turn && networkPermissionRevoked(turn) && Number.isFinite(turn.completedAt) &&
+      eligible = !!turn && turnMode(turn, "networkGoal") === "automatic" && Number.isFinite(turn.completedAt) &&
         Date.now() - turn.completedAt! * 1000 < 15 * 60000;
       output.appendLine(`Blocked goal after switch for ${session.sessionId}: ${eligible ? "recent network permission failure; awaiting verified resume prompt" : "no matching recent network permission failure"}.`);
     }
@@ -916,18 +857,24 @@ async function resumeResponse(
 ): Promise<void> {
   const responseKey = path.basename(responseFile);
   if (resumedResponses.has(responseKey) || response.sessions.length === 0) return;
-  if (!(await claimResponse(responseFile, response))) return;
-  resumedResponses.add(responseKey);
+  if (response.ideKind !== ideKind || !compatibleWorkspace(response)) return;
+  if (response.clientId !== clientId && !await originalClientIsStale(response)) return;
   cancelRetries();
   retryBlockedUntil = Date.now() + 2 * 60000;
 
   if (request.phase === "cancelled") {
+    resumedResponses.add(responseKey);
     output.appendLine(`Discarded cancelled resume request ${request.requestId}.`);
     return;
   }
 
+  if (!await reserveResponse(bridgeRoot, responseKey)) return;
   for (const [index, session] of response.sessions.entries()) {
     const outcomeBase = `${request.requestId}-${crypto.createHash("sha256").update(responseKey).digest("hex").slice(0,16)}-${index}`;
+    if (!await claimSession(bridgeRoot, outcomeBase)) {
+      output.appendLine(`Previous launch claimed for ${session.terminalName}. Inspect the terminal if startup is unconfirmed.`);
+      continue;
+    }
     try {
       await resumeSession(session, outcomeBase);
       output.appendLine(`Sent ${session.tool} resume command in ${session.cwd}; startup is not yet verified.`);
@@ -939,37 +886,14 @@ async function resumeResponse(
       );
     }
   }
+  resumedResponses.add(responseKey);
 }
 
 async function pollBridge(): Promise<void> {
   if (polling || !enabled()) return;
   polling = true;
   try {
-    const requestsDir = path.join(bridgeRoot, "requests");
-    const requestFiles = await fs.readdir(requestsDir).catch(() => [] as string[]);
-    for (const fileName of requestFiles.filter((name) => name.endsWith(".json"))) {
-      const requestFile = path.join(requestsDir, fileName);
-      const request = await readJson<BridgeRequest>(requestFile);
-      if (!request || request.version !== PROTOCOL_VERSION || !SESSION_ID.test(request.requestId) || !["codex", "agy"].includes(request.tool) || !["prepare", "ready", "cancelled"].includes(request.phase)) continue;
-      if (!Number.isFinite(request.createdAtMs) || request.createdAtMs > Date.now() + 5000 || Date.now() - request.createdAtMs > 5 * 60000) continue;
-
-      if (request.phase === "prepare") {
-        retryBlockedUntil = Math.max(retryBlockedUntil, Date.now() + 10000);
-        await captureRequest(request);
-        continue;
-      }
-
-      const responsesDir = path.join(bridgeRoot, "responses");
-      const responseFiles = await fs.readdir(responsesDir).catch(() => [] as string[]);
-      for (const responseName of responseFiles.filter((name) =>
-        name.startsWith(`${request.requestId}-`),
-      )) {
-        const responseFile = path.join(responsesDir, responseName);
-        const response = await readJson<BridgeResponse>(responseFile);
-        if (!response || response.version !== PROTOCOL_VERSION || response.requestId !== request.requestId || !Array.isArray(response.sessions) || !Array.isArray(response.workspaceFolders)) continue;
-        await resumeResponse(responseFile, request, response);
-      }
-    }
+    await processBridgeRequests(bridgeRoot, captureRequest, resumeResponse);
   } finally {
     polling = false;
   }
@@ -977,6 +901,7 @@ async function pollBridge(): Promise<void> {
 
 export function activate(context: vscode.ExtensionContext): void {
   stopped = false;
+  extensionVersion = context.extension?.packageJSON.version;
   discoveryScript = path.join(context.extensionPath, "dist", "discover-sessions.ps1");
   output = vscode.window.createOutputChannel("AI Account Switcher Resume");
   const appendLine = output.appendLine.bind(output);
@@ -987,6 +912,13 @@ export function activate(context: vscode.ExtensionContext): void {
     output.appendLine(`Disabled in remote extension host: ${vscode.env.remoteName}.`);
     return;
   }
+  registerRecoveryControls(context, async (terminal, provider) => {
+    const active = activeExecutions.get(terminal);
+    if (!active || active.tool !== provider) return {};
+    if (provider !== "codex" || !active.sessionId) return { text: active.recentText };
+    const turn = await within(codexReader.latestTurn(active.sessionId, active.cwd), 4000);
+    return activeExecutions.get(terminal) === active ? { turn } : {};
+  });
   startTerminalObservation(context, line => output.appendLine(line));
 
   bridgeRoot = path.join(os.homedir(), ".codex-switcher", "ide-bridge");
@@ -1036,13 +968,14 @@ export function activate(context: vscode.ExtensionContext): void {
       } catch { void vscode.window.showWarningMessage("Could not verify this Codex session and workspace. Check the ID and installed CLI."); }
     }),
     vscode.window.onDidStartTerminalShellExecution((event) => {
+      clearRecovery(event.terminal);
       terminalExecutions.set(event.terminal, event.execution);
       const tool = classifyCommand(event.execution.commandLine.value);
       if (!tool) return;
       resetTerminalBuffer(event.terminal);
       const attempt = resumeAttempts.get(event.terminal);
       if (attempt && !attempt.execution) attempt.execution = event.execution;
-      const cwd = event.shellIntegration.cwd?.fsPath ?? workspaceFolders()[0];
+      const cwd = event.shellIntegration.cwd?.fsPath ?? (tool === "codex" ? workspaceFolders()[0] : undefined);
       if (!cwd) {
         output.appendLine(`Ignored ${tool} terminal because its working directory is unknown.`);
         return;
@@ -1056,7 +989,7 @@ export function activate(context: vscode.ExtensionContext): void {
         updatePrompt: tool === "codex" ? new CodexUpdatePrompt() : undefined,
         yolo: yoloFromCommand(event.execution.commandLine.value),
         resumeLast: isLastResumeCommand(event.execution.commandLine.value),
-        sessionId: tool === "codex" ? sessionIdFromCommand(event.execution.commandLine.value) : undefined,
+        sessionId: sessionIdFromCommand(event.execution.commandLine.value),
       };
       try {
         active.launch = launchFromCommand(event.execution.commandLine.value);
@@ -1068,7 +1001,9 @@ export function activate(context: vscode.ExtensionContext): void {
           if (args[i] === "--cd" || args[i] === "-C") active.cwd = path.resolve(cwd, args[++i]);
         }
       }
-      catch (error) { active.launchError = String(error); }
+      catch (error) {
+        active.launchError = tool === "codex" ? String(error) : "Launch options unsupported for automatic resume.";
+      }
       activeExecutions.set(event.terminal, active);
       clearDialogCleaner(event.terminal);
       const cleanupLaunch = cleanupLaunches.get(event.terminal);
@@ -1079,6 +1014,11 @@ export function activate(context: vscode.ExtensionContext): void {
           readGoal: () => codexReader.readGoal(cleanupLaunch.sessionId, active.cwd),
           valid: () => !stopped && cleanupDialogs() && activeExecutions.get(event.terminal) === active && active.sessionId === cleanupLaunch.sessionId,
           dismiss: () => {
+            if (mode("staleGoalDialog") === "ask") {
+              ask(event.terminal, "staleGoalDialog", cleanupLaunch.sessionId, "Verified a stale Codex goal dialog. Dismiss it in the terminal.");
+              return;
+            }
+            explain(event.terminal, "Dismissed a verified stale goal dialog.");
             clearPendingGoal(event.terminal);
             event.terminal.sendText("\x1b", false);
             output.appendLine("Dismissed a stale goal-resume dialog after verifying the goal was cleared or completed.");
@@ -1086,8 +1026,8 @@ export function activate(context: vscode.ExtensionContext): void {
         });
         dialogCleaners.set(event.terminal, cleaner);
       }
+      void observeExecution(event.terminal, active);
       if (tool === "codex") {
-        void observeExecution(event.terminal, active);
         if (active.sessionId) void within(codexReader.readGoal(active.sessionId, cwd), 4000);
       }
       void event.terminal.processId.then((processId) => {
@@ -1155,7 +1095,7 @@ export function activate(context: vscode.ExtensionContext): void {
   discoveryTimer = setInterval(() => void refreshDiscovery(), 5000);
   retryTimer = setInterval(() => { void pollCapacityRetries(); void pollNetworkGoalResumes(); }, 7000);
   pollTimer = setInterval(() => void pollBridge().catch(error => output.appendLine(`Bridge check failed: ${String(error)}`)), POLL_INTERVAL_MS);
-  output.appendLine(`Bridge active for ${ideKind} as ${clientId}; desktop goal continuation ${continueGoals() ? "on" : "off"}.`);
+  output.appendLine(`Bridge ${extensionVersion ?? "unknown version"} active for ${ideKind} as ${clientId}; desktop goal continuation ${continueGoals() ? "on" : "off"}.`);
 }
 
 export async function deactivate(): Promise<void> {

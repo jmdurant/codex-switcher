@@ -41,6 +41,10 @@ struct AntigravitySessionSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AntigravityAccount {
     #[serde(default)]
+    linux_agy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agy_auto_checked_at: Option<DateTime<Utc>>,
+    #[serde(default)]
     keychain_only: bool,
     #[serde(default)]
     profile_name: Option<String>,
@@ -61,6 +65,10 @@ struct AntigravityAccountsStore {
     #[serde(default)]
     active_account_id: Option<String>,
     #[serde(default)]
+    active_agy_account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_agy_account_id: Option<String>,
+    #[serde(default)]
     accounts: Vec<AntigravityAccount>,
 }
 
@@ -74,6 +82,7 @@ pub struct AntigravityAccountInfo {
     pub name: String,
     pub email: Option<String>,
     pub is_active: bool,
+    pub linux_agy: bool,
     pub created_at: DateTime<Utc>,
     pub last_used_at: Option<DateTime<Utc>>,
 }
@@ -85,6 +94,7 @@ impl AntigravityAccountInfo {
             name: account.name.clone(),
             email: account.email.clone(),
             is_active: active_id == Some(account.id.as_str()),
+            linux_agy: account.linux_agy,
             created_at: account.created_at,
             last_used_at: account.last_used_at,
         }
@@ -111,8 +121,74 @@ pub fn list_antigravity_accounts() -> Result<Vec<AntigravityAccountInfo>> {
     Ok(store
         .accounts
         .iter()
-        .map(|account| AntigravityAccountInfo::from_account(account, active_id))
+        .map(|account| {
+            let selected = if account.linux_agy {
+                store.active_agy_account_id.as_deref()
+            } else {
+                active_id
+            };
+            AntigravityAccountInfo::from_account(account, selected)
+        })
         .collect())
+}
+
+fn read_agy_login() -> Result<(String, Vec<u8>)> {
+    let credential = super::antigravity_cli::read_credential()?;
+    let email = super::antigravity_cli::probe_identity()?;
+    anyhow::ensure!(
+        super::antigravity_cli::read_credential()? == credential,
+        "The agy login changed while checking its email. Try again once agy finishes signing in."
+    );
+    Ok((email, credential))
+}
+
+pub fn capture_agy_account(name: String) -> Result<AntigravityAccountInfo> {
+    with_store(|store| {
+        let (email, credential) = read_agy_login()?;
+        store.pending_agy_account_id = None;
+        Ok(upsert_agy_account(store, name.trim(), email, &credential))
+    })
+}
+
+fn upsert_agy_account(
+    store: &mut AntigravityAccountsStore,
+    name: &str,
+    email: String,
+    credential: &[u8],
+) -> AntigravityAccountInfo {
+    let account = if let Some(account) = store
+        .accounts
+        .iter_mut()
+        .find(|account| account.linux_agy && account.email.as_deref() == Some(email.as_str()))
+    {
+        account.credential_base64 = BASE64.encode(credential);
+        if !name.is_empty() {
+            account.name = name.to_owned();
+        }
+        account
+    } else {
+        store.accounts.push(AntigravityAccount {
+            linux_agy: true,
+            agy_auto_checked_at: None,
+            keychain_only: true,
+            profile_name: None,
+            id: Uuid::new_v4().to_string(),
+            name: if name.is_empty() {
+                email.clone()
+            } else {
+                name.to_owned()
+            },
+            email: Some(email),
+            auth_status: String::new(),
+            oauth_token: String::new(),
+            credential_base64: BASE64.encode(credential),
+            created_at: Utc::now(),
+            last_used_at: None,
+        });
+        store.accounts.last_mut().unwrap()
+    };
+    store.active_agy_account_id = Some(account.id.clone());
+    AntigravityAccountInfo::from_account(account, store.active_agy_account_id.as_deref())
 }
 
 pub fn capture_antigravity_account(name: String) -> Result<AntigravityAccountInfo> {
@@ -131,7 +207,7 @@ fn insert_captured_account(
     if store
         .accounts
         .iter()
-        .any(|account| account.name == snapshot.name)
+        .any(|account| !account.linux_agy && account.name == snapshot.name)
     {
         anyhow::bail!(
             "An Antigravity account named '{}' already exists",
@@ -142,7 +218,7 @@ fn insert_captured_account(
         store
             .accounts
             .iter()
-            .any(|account| account.email.as_ref() == Some(email))
+            .any(|account| !account.linux_agy && account.email.as_ref() == Some(email))
     }) {
         anyhow::bail!("This Antigravity account has already been captured");
     }
@@ -158,17 +234,25 @@ fn insert_captured_account(
     ))
 }
 
-pub fn switch_antigravity_account(account_id: &str, force: bool) -> Result<()> {
+pub fn switch_antigravity_account(account_id: &str, force: bool) -> Result<bool> {
     let _lock = lock_operations()?;
+    let mut store = load_store()?;
+    if let Some(_account) = store
+        .accounts
+        .iter()
+        .find(|account| account.id == account_id && account.linux_agy)
+        .cloned()
+    {
+        return switch_agy_account(&mut store, &_account, None, || Ok(())).map(|()| true);
+    }
     // The frontend force-close flow must actually finish before replacing
     // credentials; a force flag is not proof that macOS processes exited.
     if !force || cfg!(target_os = "macos") {
         ensure_antigravity_not_running()?;
     }
 
-    let mut store = load_store()?;
     if store.active_account_id.as_deref() == Some(account_id) {
-        return Ok(());
+        return Ok(false);
     }
 
     let live_snapshot = if store.active_account_id.is_some() {
@@ -231,6 +315,250 @@ pub fn switch_antigravity_account(account_id: &str, force: bool) -> Result<()> {
         };
     }
 
+    Ok(false)
+}
+
+fn switch_agy_account(
+    store: &mut AntigravityAccountsStore,
+    target: &AntigravityAccount,
+    auto: Option<(&[u8], [Option<u8>; 2])>,
+    recheck: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    use super::antigravity_cli::{ensure_stopped, probe_identity, read_credential, read_usage, replace_credential};
+
+    ensure_stopped()?;
+    recover_agy_switch(store)?;
+    let (live_email, previous) = read_agy_login()?;
+    let target_email = target
+        .email
+        .as_deref()
+        .context("Saved agy account has no verified email")?;
+    anyhow::ensure!(
+        store.accounts.iter().any(|account| {
+            account.linux_agy && account.email.as_deref() == Some(live_email.as_str())
+        }),
+        "Capture the current agy login before switching so it can be restored later"
+    );
+    if let Some((expected_credential, _)) = auto {
+        anyhow::ensure!(previous == expected_credential, "The agy login changed during the quota check");
+    }
+    upsert_agy_account(store, "", live_email.clone(), &previous);
+    save_store(store)?;
+    if live_email == target_email {
+        return Ok(());
+    }
+
+    let replacement = BASE64
+        .decode(&target.credential_base64)
+        .context("Stored agy credential is invalid")?;
+    recheck()?;
+    // Keep the current selection and both snapshots on disk until verification
+    // commits, so another check can recover an interrupted credential change.
+    store.pending_agy_account_id = Some(target.id.clone());
+    save_store(store)?;
+    let result = replace_and_verify_agy_login(
+        &previous,
+        replacement,
+        |expected, next| {
+            ensure_stopped()?;
+            replace_credential(expected, next)
+        },
+        |rollback_credential| {
+            let email = probe_identity()?;
+            anyhow::ensure!(
+                email == target_email,
+                "agy reported a different account than the selected login"
+            );
+            ensure_stopped()?;
+            *rollback_credential = read_credential()?;
+            if let Some((_, current_headroom)) = auto {
+                let candidate = read_usage(rollback_credential)?.headroom();
+                anyhow::ensure!(
+                    agy_candidate_has_headroom(current_headroom, candidate),
+                    "The candidate agy account lacks verified quota in a monitored model group"
+                );
+                ensure_stopped()?;
+            }
+            upsert_agy_account(store, "", email, rollback_credential);
+            if let Some(account) = store.accounts.iter_mut().find(|account| account.id == target.id) {
+                account.last_used_at = Some(Utc::now());
+            }
+            store.pending_agy_account_id = None;
+            save_store(store)
+        },
+    );
+    if result.is_err() {
+        // A failed check usually restored the live credential already. Clear
+        // the marker only if the persisted snapshots can confirm that state.
+        let _ = load_store().and_then(|mut persisted| recover_agy_switch(&mut persisted));
+    }
+    result
+}
+
+fn recover_agy_switch(store: &mut AntigravityAccountsStore) -> Result<()> {
+    use super::antigravity_cli::{ensure_stopped, read_credential, replace_credential};
+
+    let Some(pending_id) = store.pending_agy_account_id.as_deref() else {
+        return Ok(());
+    };
+    let credential_for = |id: Option<&str>| -> Result<Vec<u8>> {
+        let account = store.accounts.iter().find(|account| account.linux_agy && Some(account.id.as_str()) == id)
+            .context("An interrupted agy switch is missing a saved login. Verify and capture the current agy login.")?;
+        BASE64.decode(&account.credential_base64).context("Stored agy credential is invalid")
+    };
+    let before = credential_for(store.active_agy_account_id.as_deref())?;
+    let live = read_credential()?;
+    if live != before {
+        let staged = credential_for(Some(pending_id))?;
+        anyhow::ensure!(live == staged, "The agy login changed after an interrupted switch. Verify and capture the current agy login.");
+        ensure_stopped()?;
+        replace_credential(&staged, &before)?;
+    }
+    store.pending_agy_account_id = None;
+    save_store(store)
+}
+
+pub fn get_live_agy_usage() -> Result<super::antigravity_cli::AgyUsageInfo> {
+    use super::antigravity_cli::{probe_identity, read_credential, read_usage};
+    use sha2::{Digest, Sha256};
+
+    static VERIFIED_EMAIL: Mutex<Option<([u8; 32], String)>> = Mutex::new(None);
+    let _lock = lock_operations()?;
+    let credential = read_credential()?;
+    let mut usage = read_usage(&credential)?;
+    if let Some(email) = load_store()
+        .ok()
+        .and_then(|store| agy_email_for_credential(&store, &credential))
+    {
+        usage.email = Some(email);
+        return Ok(usage);
+    }
+
+    let fingerprint: [u8; 32] = Sha256::digest(&credential).into();
+    let mut cache = VERIFIED_EMAIL.lock().map_err(|_| anyhow::anyhow!("Could not read the verified agy login"))?;
+    if let Some((_, email)) = cache.as_ref().filter(|(known, _)| *known == fingerprint) {
+        usage.email = Some(email.clone());
+    } else {
+        let email = probe_identity().ok();
+        anyhow::ensure!(
+            read_credential()? == credential,
+            "The agy login changed while checking its email. Refresh quota to check the new login."
+        );
+        if let Some(email) = email {
+            *cache = Some((fingerprint, email.clone()));
+            usage.email = Some(email);
+        }
+    }
+    Ok(usage)
+}
+
+fn agy_email_for_credential(store: &AntigravityAccountsStore, credential: &[u8]) -> Option<String> {
+    let mut emails = store.accounts.iter()
+        .filter(|account| account.linux_agy)
+        .filter(|account| BASE64.decode(&account.credential_base64).is_ok_and(|saved| saved == credential))
+        .filter_map(|account| account.email.as_deref());
+    let email = emails.next()?;
+    emails.all(|other| other == email).then(|| email.to_owned())
+}
+
+fn agy_candidate_has_headroom(current: [Option<u8>; 2], candidate: [Option<u8>; 2]) -> bool {
+    current.into_iter().zip(candidate).all(|(reported, available)| {
+        reported.is_none() || available.is_some_and(|remaining| remaining > 0)
+    })
+}
+
+pub fn auto_switch_agy() -> Result<super::ProviderSwitchOutcome> {
+    use super::antigravity_cli::{ensure_stopped, read_credential, read_usage};
+
+    let _lock = lock_operations()?;
+    let mut store = load_store()?;
+    recover_agy_switch(&mut store)?;
+    let Some(active) = store.accounts.iter().find(|account| {
+        account.linux_agy && store.active_agy_account_id.as_deref() == Some(&account.id)
+    }) else {
+        return Ok(super::ProviderSwitchOutcome::Waiting("Capture the current agy login before auto-switching.".into()));
+    };
+    if store.accounts.iter().filter(|account| account.linux_agy).count() < 2 {
+        return Ok(super::ProviderSwitchOutcome::Waiting("Capture a second agy login to use auto-switch.".into()));
+    }
+    let email = active.email.clone().context("The saved agy login has no verified email")?;
+    let active_id = active.id.clone();
+    let mut credential = read_credential()?;
+    let mut headroom = read_usage(&credential)?.headroom();
+    if !headroom.contains(&Some(0)) {
+        return Ok(super::ProviderSwitchOutcome::Waiting("No agy model group has reported an exhausted quota window.".into()));
+    }
+    if BASE64.decode(&active.credential_base64)? != credential {
+        ensure_stopped()?;
+        let (live_email, live_credential) = read_agy_login()?;
+        if live_email != email {
+            return Ok(super::ProviderSwitchOutcome::Waiting("Capture the current agy login before auto-switching.".into()));
+        }
+        if live_credential != credential {
+            credential = live_credential;
+            headroom = read_usage(&credential)?.headroom();
+            if !headroom.contains(&Some(0)) {
+                return Ok(super::ProviderSwitchOutcome::Waiting("No agy model group has reported an exhausted quota window.".into()));
+            }
+        }
+        upsert_agy_account(&mut store, "", email.clone(), &credential);
+        save_store(&store)?;
+    }
+    ensure_stopped()?;
+    let now = Utc::now();
+    let candidate = store.accounts.iter_mut().filter(|account| {
+        account.linux_agy && account.id != active_id
+            && account.agy_auto_checked_at.is_none_or(|at| now - at >= chrono::TimeDelta::minutes(5))
+    }).min_by_key(|account| (account.agy_auto_checked_at, account.last_used_at));
+    let Some(candidate) = candidate else {
+        return Ok(super::ProviderSwitchOutcome::Waiting("Waiting to recheck alternative agy accounts.".into()));
+    };
+    candidate.agy_auto_checked_at = Some(now);
+    let candidate = candidate.clone();
+    save_store(&store)?;
+    switch_agy_account(&mut store, &candidate, Some((&credential, headroom)), || Ok(()))?;
+    Ok(super::ProviderSwitchOutcome::Switched("Switched agy accounts. Start agy to use the selected login.".into()))
+}
+
+pub(crate) fn agent_switch_agy(account_id: &str, expected: &str, recheck: impl FnOnce() -> Result<()>) -> Result<()> {
+    use super::antigravity_cli::{ensure_stopped, read_usage};
+
+    let _lock = lock_operations()?;
+    ensure_stopped()?;
+    let mut store = load_store()?;
+    recover_agy_switch(&mut store)?;
+    anyhow::ensure!(account_id != expected, "agy target is already selected");
+    let (email, credential) = read_agy_login()?;
+    anyhow::ensure!(store.active_agy_account_id.as_deref() == Some(expected) && store.accounts.iter().any(|account| {
+        account.linux_agy && account.id == expected && account.email.as_deref() == Some(email.as_str())
+    }), "The active agy login changed; refresh quota options");
+    let target = store.accounts.iter().find(|account| account.linux_agy && account.id == account_id)
+        .context("Saved agy account not found")?.clone();
+    let headroom = read_usage(&credential)?.headroom();
+    anyhow::ensure!(headroom.iter().any(Option::is_some), "The current agy login has no complete quota group to compare");
+    switch_agy_account(&mut store, &target, Some((&credential, headroom)), recheck).map_err(|error| {
+        if error.to_string().starts_with("Could not restore the previous agy login") {
+            anyhow::anyhow!("UNCERTAIN: {error}")
+        } else { error }
+    })
+}
+
+fn replace_and_verify_agy_login(
+    previous: &[u8],
+    mut replacement: Vec<u8>,
+    replace: impl Fn(&[u8], &[u8]) -> Result<()>,
+    verify: impl FnOnce(&mut Vec<u8>) -> Result<()>,
+) -> Result<()> {
+    replace(previous, &replacement)?;
+    let finalize = verify(&mut replacement);
+    if let Err(error) = finalize {
+        return match replace(&replacement, previous) {
+            Ok(()) => Err(error.context("The previous agy login was restored")),
+            Err(rollback_error) => Err(error.context(format!(
+                "Could not restore the previous agy login: {rollback_error:#}. Check the account in agy before retrying."
+            ))),
+        };
+    }
     Ok(())
 }
 
@@ -282,6 +610,11 @@ pub fn kill_antigravity_processes() -> Result<KillAntigravityProcessesResult> {
 
 pub fn delete_antigravity_account(account_id: &str) -> Result<()> {
     with_store(|store| {
+        anyhow::ensure!(
+            store.pending_agy_account_id.is_none() || (store.pending_agy_account_id.as_deref() != Some(account_id)
+                && store.active_agy_account_id.as_deref() != Some(account_id)),
+            "Verify and capture the current agy login before removing accounts involved in an interrupted switch"
+        );
         let previous_len = store.accounts.len();
         store.accounts.retain(|account| account.id != account_id);
         if store.accounts.len() == previous_len {
@@ -289,6 +622,9 @@ pub fn delete_antigravity_account(account_id: &str) -> Result<()> {
         }
         if store.active_account_id.as_deref() == Some(account_id) {
             store.active_account_id = None;
+        }
+        if store.active_agy_account_id.as_deref() == Some(account_id) {
+            store.active_agy_account_id = None;
         }
         Ok(())
     })
@@ -485,6 +821,8 @@ fn account_from_snapshot(name: String, snapshot: AntigravitySessionSnapshot) -> 
     };
 
     AntigravityAccount {
+        linux_agy: false,
+        agy_auto_checked_at: None,
         keychain_only: snapshot.keychain_only,
         profile_name: snapshot.profile_name,
         id: Uuid::new_v4().to_string(),
@@ -700,7 +1038,7 @@ fn write_state_value(connection: &Connection, key: &str, value: &str) -> Result<
 }
 
 #[cfg(windows)]
-fn read_antigravity_credential() -> Result<Vec<u8>> {
+pub(crate) fn read_antigravity_credential() -> Result<Vec<u8>> {
     use std::{ptr, slice};
     use windows_sys::Win32::Security::Credentials::{
         CredFree, CredReadW, CREDENTIALW, CRED_TYPE_GENERIC,
@@ -726,7 +1064,7 @@ fn read_antigravity_credential() -> Result<Vec<u8>> {
 }
 
 #[cfg(windows)]
-fn write_antigravity_credential(value: &[u8]) -> Result<()> {
+pub(super) fn write_antigravity_credential(value: &[u8]) -> Result<()> {
     use windows_sys::Win32::Security::Credentials::{
         CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
     };
@@ -758,24 +1096,24 @@ fn wide_null(value: &str) -> Vec<u16> {
 }
 
 #[cfg(target_os = "macos")]
-fn read_antigravity_credential() -> Result<Vec<u8>> {
+pub(crate) fn read_antigravity_credential() -> Result<Vec<u8>> {
     super::antigravity_macos::read_credential()
 }
 
 #[cfg(target_os = "macos")]
-fn write_antigravity_credential(value: &[u8]) -> Result<()> {
+pub(super) fn write_antigravity_credential(value: &[u8]) -> Result<()> {
     super::antigravity_macos::write_credential(value)
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn read_antigravity_credential() -> Result<Vec<u8>> {
+pub(crate) fn read_antigravity_credential() -> Result<Vec<u8>> {
     // Linux stores the complete OAuth credential in the unified state row;
     // there is no separate credential-manager blob to copy.
     Ok(Vec::new())
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn write_antigravity_credential(_value: &[u8]) -> Result<()> {
+pub(super) fn write_antigravity_credential(_value: &[u8]) -> Result<()> {
     Ok(())
 }
 
@@ -806,6 +1144,7 @@ fn running_antigravity_processes() -> Result<Vec<String>> {
                 ])
                 .output()
                 .context("Failed to check for running Antigravity processes")?;
+            anyhow::ensure!(output.status.success(), "Could not inspect running Antigravity processes");
             if String::from_utf8_lossy(&output.stdout)
                 .lines()
                 .any(|line| line.trim_start().starts_with('"'))
@@ -1159,6 +1498,60 @@ mod tests {
     }
 
     #[test]
+    fn agy_capture_updates_the_same_email_without_changing_the_ide_login() {
+        let email = "work@example.com";
+        let desktop = account(Some(email), "desktop");
+        let desktop_id = desktop.id.clone();
+        let mut store = AntigravityAccountsStore {
+            active_account_id: Some(desktop_id.clone()),
+            accounts: vec![desktop],
+            ..Default::default()
+        };
+
+        let first = upsert_agy_account(&mut store, "Work", email.to_string(), b"first");
+        let updated = upsert_agy_account(&mut store, "", email.to_string(), b"updated");
+        assert_eq!(agy_email_for_credential(&store, b"updated").as_deref(), Some(email));
+        assert_eq!(agy_email_for_credential(&store, b"first"), None);
+        assert_eq!(first.id, updated.id);
+        assert_eq!(updated.name, "Work");
+        assert_eq!(store.accounts.len(), 2);
+        assert_eq!(store.active_account_id, Some(desktop_id));
+        assert_eq!(store.active_agy_account_id, Some(first.id));
+        assert_eq!(BASE64.decode(&store.accounts[1].credential_base64).unwrap(), b"updated");
+    }
+
+    #[test]
+    fn agy_switch_maintains_headroom_in_each_reported_group() {
+        let current = [Some(10), Some(0)];
+        assert!(agy_candidate_has_headroom(current, [Some(1), Some(25)]));
+        assert!(!agy_candidate_has_headroom(current, [Some(0), Some(25)]));
+        assert!(!agy_candidate_has_headroom(current, [Some(30), None]));
+        assert!(agy_candidate_has_headroom([None, Some(0)], [None, Some(30)]));
+    }
+
+    #[test]
+    fn failed_agy_verification_restores_the_previous_login() {
+        use std::cell::RefCell;
+
+        let keyring = RefCell::new(b"previous".to_vec());
+        let result = replace_and_verify_agy_login(
+            b"previous",
+            b"replacement".to_vec(),
+            |expected, next| {
+                assert_eq!(*keyring.borrow(), expected);
+                keyring.replace(next.to_vec());
+                Ok(())
+            },
+            |_| {
+                assert_eq!(*keyring.borrow(), b"replacement");
+                anyhow::bail!("unexpected account")
+            },
+        );
+        assert_eq!(*keyring.borrow(), b"previous");
+        assert!(result.unwrap_err().to_string().contains("previous agy login was restored"));
+    }
+
+    #[test]
     fn active_snapshot_reconciliation_preserves_new_live_credentials() {
         let stored = account(Some("person@example.com"), "old");
         let active_id = stored.id.clone();
@@ -1166,6 +1559,7 @@ mod tests {
             version: 1,
             active_account_id: Some(active_id),
             accounts: vec![stored],
+            ..Default::default()
         };
         let live = snapshot(Some("PERSON@example.com"), "new");
 
@@ -1187,6 +1581,7 @@ mod tests {
             version: 1,
             active_account_id: Some(active_id),
             accounts: vec![stored],
+            ..Default::default()
         };
         let live = snapshot(Some("other@example.com"), "new");
 
@@ -1299,6 +1694,7 @@ mod tests {
             version: 1,
             active_account_id: Some(stored.id.clone()),
             accounts: vec![stored],
+            ..Default::default()
         };
         assert!(reconcile_active_account_snapshot(&mut store, &snapshot(None, "new")).is_err());
         assert_eq!(store.accounts[0].oauth_token, "oauth-old");
@@ -1313,6 +1709,7 @@ mod tests {
             version: 1,
             active_account_id: Some(stored.id.clone()),
             accounts: vec![stored],
+            ..Default::default()
         };
         let mut live = snapshot(Some("person@example.com"), "new");
         live.profile_name = Some("Antigravity IDE".into());
@@ -1361,6 +1758,7 @@ mod tests {
             version: 1,
             active_account_id: None,
             accounts: vec![account(Some("first@example.com"), "first")],
+            ..Default::default()
         };
 
         save_store_to_path(&store, &path).unwrap();

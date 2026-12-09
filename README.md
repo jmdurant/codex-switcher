@@ -22,9 +22,9 @@
 - **macOS Dock Control** – Keep AI Account Switcher in the Dock or run it as a menu bar only app, with a first-close prompt and a tray fallback
 - **Rate-Limit Monitoring** – View real-time 5-hour session and weekly usage, reset timing, credits, and subscription expiry
 - **Blocked Switch Recovery** – Detect running Codex sessions and offer a force-close flow before retrying the account switch
-- **IDE Terminal Resume (experimental)** – With the companion extension installed, resume Codex and `agy` sessions in VS Code or Antigravity integrated terminals after a forced profile switch
+- **IDE Terminal Resume (experimental)** – With the companion extension installed, resume Codex, Claude Code, and `agy` sessions in VS Code or Antigravity integrated terminals after switching profiles
 - **Dual Login Mode** – Authenticate with ChatGPT OAuth or import existing `auth.json` files
-- **Antigravity / Gemini Sessions** – Capture and switch Antigravity desktop sessions; the `agy` CLI uses the same selected session
+- **Antigravity / Gemini Sessions** – Capture and switch Antigravity desktop and `agy` CLI logins
 - **Claude Code Accounts** – Capture and switch subscription logins, preserve refreshed credentials, and display reported 5-hour and weekly limits in the app and tray
 
 ## Installation
@@ -137,8 +137,8 @@ target, packages the companion extension, and builds a local app on pull request
 Codex account switching, process detection, Dock/menu bar settings, and launch at
 login have macOS implementations. Antigravity / agy also supports macOS Keychain
 capture/switching, process detection and force-close, live usage, and reopening
-Antigravity IDE for terminal resume. Linux Antigravity credential and usage
-integration remains unimplemented.
+Antigravity IDE for terminal resume. Linux supports `agy` capture and switching
+when `agy` stores its Google login in the desktop keyring.
 
 ### IDE Terminal Resume Companion
 
@@ -147,12 +147,11 @@ using an exact linked session and preserving its budget. See
 [Continue interrupted Codex goals](ide-extension/README.md#continue-interrupted-codex-goals)
 for setup and supported terminal states.
 
-The optional companion extension lets a forced account switch return an active
-Codex or `agy` session to its VS Code-compatible integrated terminal. It uses
-terminal shell integration to capture the tool and working directory, then runs
-`codex resume --last` or `agy --continue` after the switch. If Antigravity must
-close for its credential replacement, the switcher reopens it and the extension
-creates a replacement terminal in the original workspace.
+The companion extension uses shell integration to capture Codex, Claude Code,
+and `agy` sessions in VS Code or Antigravity integrated terminals. After a
+switch, it launches the provider's resume command in the original working
+directory. If Antigravity must close for the credential change, the switcher
+can reopen it so the extension can restore the terminal.
 
 ```bash
 pnpm --dir ide-extension run package
@@ -347,8 +346,19 @@ The collector stores quota percentages, reset times, observation times, and an
 account/session binding; it does not store prompts or transcripts. A project
 status-line override can prevent the user-level collector from running.
 
-Claude switching does not force-close or automatically resume sessions, and is
-not included in Codex auto-switching. Native macOS Keychain and Unix process
+On Linux, **Add Claude account** opens Claude Code's sign-in command in a terminal
+and captures the login when the command completes. Exit running Claude Code
+sessions before adding another login.
+
+**Auto-switch Claude accounts** defaults to on in **Settings → Quota & switching** and switches
+after a reported limit reaches 100% used. The desktop app must be open with usage
+tracking enabled. The alternative needs positive quota in both windows from a
+report no older than five minutes. The switcher waits for Claude Code to exit.
+With the companion extension, click **Switch** while the CLI is running to
+capture the integrated terminal. Exit Claude Code, then click **Switch** again.
+Auto-switch captures the terminal when it finds an eligible switch and retries
+after the session exits.
+Native macOS Keychain and Unix process
 checks require validation on those systems; the local integration checks were
 performed on Windows with isolated test credentials.
 
@@ -367,6 +377,30 @@ The `agy` CLI uses the shared credential (Windows Credential Manager or macOS
 Keychain). macOS uses Security.framework directly, keeping tokens out of command
 arguments. macOS may ask you to allow access to the `gemini` / `antigravity`
 Keychain item when capturing or switching.
+
+On Linux, sign in to each Google account in `agy` and click **Capture agy**.
+**Add agy account** opens the CLI in a terminal and saves the account when you
+exit after signing in. If the terminal opens an existing login, enter `/logout`
+first. The switcher saves the current login before starting.
+The **agy quota** card shows the current CLI login's email and 5-hour and weekly quota
+for Gemini models and for Claude and GPT models, with reset times when reported.
+The Linux system tray shows the same login and remaining quota, refreshed every
+minute and after a switch. The **agy** and **Claude Code** submenus list captured
+accounts and open the account switch in the main window when you select an
+alternative.
+The switcher records the email reported by `agy` and uses it as the default
+account name. Capturing the same email again updates its saved login. After
+capturing the current login and the account you want to use, exit Antigravity
+and `agy`, then click **Switch**. The switcher verifies the selected email
+before marking it active. **Capture IDE** saves an editor session separately.
+**Auto-switch agy accounts** is enabled by default in **Settings → Quota & switching**.
+When `agy usage` reports zero remaining in a quota window for either model group,
+the app verifies that a saved alternative has quota in the reported groups
+before committing the switch.
+Keep the desktop app open. Switching waits for `agy` and Antigravity to exit.
+With the companion extension, click **Switch** while `agy` is still running to
+capture its terminal, then exit and click **Switch** again. Auto-switch captures
+eligible terminal sessions and retries after they exit.
 
 Quit Antigravity desktop, Antigravity IDE, and `agy` before switching. Capture each
 account while it is signed in, then use **Switch** to restore that session later.

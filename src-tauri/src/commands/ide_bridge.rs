@@ -34,7 +34,9 @@ struct IdeBridgeRequest {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct IdeBridgeClient {
+pub struct IdeBridgeClient {
+    #[serde(default)]
+    extension_version: Option<String>,
     version: u8,
     client_id: String,
     ide_kind: String,
@@ -46,6 +48,8 @@ struct IdeBridgeClient {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct IdeBridgeResponse {
+    #[serde(default)]
+    diagnostics: Vec<String>,
     version: u8,
     request_id: String,
     client_id: String,
@@ -57,6 +61,7 @@ struct IdeBridgeResponse {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IdeResumePreparation {
+    pub diagnostics: Vec<String>,
     pub request_id: Option<String>,
     pub captured_sessions: usize,
     pub responding_clients: usize,
@@ -128,7 +133,7 @@ fn now_ms() -> u64 {
 }
 
 fn validate_tool(tool: &str) -> Result<()> {
-    if matches!(tool, "codex" | "agy") {
+    if matches!(tool, "codex" | "agy" | "claude") {
         Ok(())
     } else {
         anyhow::bail!("Unsupported IDE resume tool: {tool}")
@@ -153,7 +158,7 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
         .with_context(|| format!("Failed to write IDE bridge state: {}", path.display()))
 }
 
-fn live_clients(root: &Path, tool: &str, current_ms: u64) -> Vec<IdeBridgeClient> {
+fn connected_clients(root: &Path, current_ms: u64) -> Vec<IdeBridgeClient> {
     let clients_dir = root.join("clients");
     let Ok(entries) = fs::read_dir(clients_dir) else {
         return Vec::new();
@@ -166,9 +171,22 @@ fn live_clients(root: &Path, tool: &str, current_ms: u64) -> Vec<IdeBridgeClient
             client.version == PROTOCOL_VERSION
                 && matches!(client.ide_kind.as_str(), "vscode" | "antigravity")
                 && current_ms.saturating_sub(client.updated_at_ms) <= CLIENT_MAX_AGE_MS
-                && client.active_tools.iter().any(|active| active == tool)
         })
         .collect()
+}
+
+fn live_clients(root: &Path, tool: &str, current_ms: u64) -> Vec<IdeBridgeClient> {
+    connected_clients(root, current_ms).into_iter()
+        .filter(|client| client.active_tools.iter().any(|active| active == tool))
+        .collect()
+}
+
+#[tauri::command]
+pub fn get_ide_companions() -> Result<Vec<IdeBridgeClient>, String> {
+    let root = bridge_dir().map_err(|error| error.to_string())?;
+    let mut clients = connected_clients(&root, now_ms());
+    clients.sort_by(|a, b| a.client_id.cmp(&b.client_id));
+    Ok(clients)
 }
 
 fn request_responses(
@@ -183,6 +201,7 @@ fn request_responses(
 
     entries
         .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
         .filter_map(|entry| read_json::<IdeBridgeResponse>(&entry.path()))
         .filter(|response| {
             response.version == PROTOCOL_VERSION
@@ -223,6 +242,7 @@ pub async fn prepare_ide_resume(tool: String) -> Result<IdeResumePreparation, St
     let clients = live_clients(&root, &tool, now_ms());
     if clients.is_empty() {
         return Ok(IdeResumePreparation {
+            diagnostics: Vec::new(),
             request_id: None,
             captured_sessions: 0,
             responding_clients: 0,
@@ -261,6 +281,7 @@ pub async fn prepare_ide_resume(tool: String) -> Result<IdeResumePreparation, St
     };
 
     Ok(IdeResumePreparation {
+        diagnostics: responses.iter().flat_map(|response| response.diagnostics.iter().cloned()).collect(),
         request_id: Some(request_id),
         captured_sessions: responses
             .iter()
@@ -311,7 +332,7 @@ pub(crate) async fn complete_ide_resume_internal(
     } else {
         0
     };
-    let should_reopen_antigravity = resume
+    let should_reopen_antigravity = resume && request.tool != "claude"
         && responses
             .iter()
             .any(|response| response.captured_sessions > 0 && response.ide_kind == "antigravity");
@@ -355,7 +376,22 @@ fn open_antigravity_ide() -> bool {
     crate::auth::antigravity_macos::open_ide()
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
+fn open_antigravity_ide() -> bool {
+    use std::process::{Command, Stdio};
+
+    let open = |program: &Path| {
+        Command::new(program)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn().is_ok()
+    };
+    open(Path::new("antigravity-ide")) || dirs::home_dir()
+        .is_some_and(|home| open(&home.join(".local/bin/antigravity-ide")))
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn open_antigravity_ide() -> bool {
     false
 }
@@ -379,12 +415,14 @@ mod tests {
     fn only_supported_resume_tools_are_accepted() {
         assert!(validate_tool("codex").is_ok());
         assert!(validate_tool("agy").is_ok());
+        assert!(validate_tool("claude").is_ok());
         assert!(validate_tool("powershell").is_err());
     }
 
     #[test]
     fn client_schema_tracks_tool_and_freshness_fields() {
         let client = IdeBridgeClient {
+            extension_version: None,
             version: PROTOCOL_VERSION,
             client_id: "client".into(),
             ide_kind: "vscode".into(),
@@ -402,6 +440,7 @@ mod tests {
         let clients_dir = root.join("clients");
         let now = 50_000;
         let fresh = IdeBridgeClient {
+            extension_version: Some("0.2.34".into()),
             version: PROTOCOL_VERSION,
             client_id: "fresh".into(),
             ide_kind: "vscode".into(),
@@ -409,6 +448,7 @@ mod tests {
             active_tools: vec!["codex".into()],
         };
         let stale = IdeBridgeClient {
+            extension_version: None,
             version: PROTOCOL_VERSION,
             client_id: "stale".into(),
             ide_kind: "antigravity".into(),
@@ -431,6 +471,7 @@ mod tests {
         let root = temp_bridge_dir();
         let responses_dir = root.join("responses");
         let response = IdeBridgeResponse {
+            diagnostics: Vec::new(),
             version: PROTOCOL_VERSION,
             request_id: "request-a".into(),
             client_id: "client-a".into(),
