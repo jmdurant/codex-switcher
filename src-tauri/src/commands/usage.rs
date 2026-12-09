@@ -4,6 +4,7 @@ use crate::api::usage::{
     fetch_chatgpt_account_metadata, get_account_usage, refresh_all_usage,
     warmup_account as send_warmup,
 };
+use crate::auth::TokenUse;
 use crate::auth::{
     ensure_chatgpt_tokens_fresh, get_account, load_accounts, update_account_metadata,
 };
@@ -45,7 +46,7 @@ pub async fn refresh_account_metadata(account_id: String) -> Result<AccountInfo,
     let updated = match &account.auth_data {
         AuthData::ApiKey { .. } => account,
         AuthData::ChatGPT { .. } => {
-            let refreshed = ensure_chatgpt_tokens_fresh(&account)
+            let refreshed = ensure_chatgpt_tokens_fresh(&account, TokenUse::ApiRequest)
                 .await
                 .map_err(|e| e.to_string())?;
             let live_metadata = fetch_chatgpt_account_metadata(&refreshed)

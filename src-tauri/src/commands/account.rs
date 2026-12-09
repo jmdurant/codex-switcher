@@ -1,5 +1,6 @@
 //! Account management Tauri commands
 
+use crate::auth::TokenUse;
 use crate::auth::{
     add_account, create_chatgpt_account_from_refresh_token,
     ensure_chatgpt_tokens_fresh_locked, get_active_account, import_from_auth_json,
@@ -168,7 +169,7 @@ async fn switch_account_inner(account_id: &str, expected_active: Option<&str>, p
         }
     }
 
-    let account = ensure_chatgpt_tokens_fresh_locked(&store.accounts[target_index])
+    let account = ensure_chatgpt_tokens_fresh_locked(&store.accounts[target_index], TokenUse::Login)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -227,7 +228,7 @@ pub(crate) async fn coordinated_switch(
     }
     // Verify credentials before stopping any session.
     let target = store.accounts.iter().find(|a| a.id == account_id).ok_or("Account not found")?;
-    crate::auth::ensure_chatgpt_tokens_fresh(target).await.map_err(|e| e.to_string())?;
+    crate::auth::ensure_chatgpt_tokens_fresh(target, TokenUse::Login).await.map_err(|e| e.to_string())?;
     let running = check_codex_processes().await?;
     if require_capture { crate::mcp::check_switch_policy(account_id,!running.can_switch)?; }
     let preparation = if running.can_switch { None } else { Some(prepare_ide_resume("codex".into()).await?) };

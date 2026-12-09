@@ -7,6 +7,7 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::auth::TokenUse;
 use crate::auth::{ensure_chatgpt_tokens_fresh, load_accounts, refresh_chatgpt_tokens};
 use crate::types::{AuthData, AuthMode, StoredAccount};
 
@@ -205,7 +206,7 @@ pub async fn get_account_usage_stats(account_id: String) -> Result<AccountUsageS
 }
 
 async fn fetch_profile_usage(account: &StoredAccount) -> anyhow::Result<AccountUsageStats> {
-    let fresh_account = ensure_chatgpt_tokens_fresh(account).await?;
+    let fresh_account = ensure_chatgpt_tokens_fresh(account, TokenUse::ApiRequest).await?;
     let mut response = send_profile_usage_request(&fresh_account).await?;
 
     if response.status() == StatusCode::UNAUTHORIZED {
@@ -282,7 +283,7 @@ async fn fetch_reset_credits(account: &StoredAccount) -> anyhow::Result<AccountR
 /// Reset availability must not depend on profile-statistics parsing or availability.
 pub async fn get_reset_credits(account_id: &str) -> anyhow::Result<AccountResetCredits> {
     let account = crate::auth::get_account(account_id)?.ok_or_else(|| anyhow::anyhow!("Account not found"))?;
-    let account = ensure_chatgpt_tokens_fresh(&account).await?;
+    let account = ensure_chatgpt_tokens_fresh(&account, TokenUse::ApiRequest).await?;
     fetch_reset_credits(&account).await
 }
 
@@ -326,7 +327,7 @@ pub(crate) async fn consume_reset_credit(account_id: &str, credit_id: &str, requ
     let store = load_accounts()?;
     anyhow::ensure!(store.active_account_id.as_deref() == Some(account_id), "Active account changed before redemption");
     let account = store.accounts.iter().find(|a| a.id == account_id).ok_or_else(|| anyhow::anyhow!("Account not found"))?;
-    let account = crate::auth::ensure_chatgpt_tokens_fresh_locked(account).await?;
+    let account = crate::auth::ensure_chatgpt_tokens_fresh_locked(account, TokenUse::ApiRequest).await?;
     let (token, workspace) = extract_chatgpt_auth(&account)?;
     send_reset_credit_request(&format!("{CHATGPT_RESET_CREDITS_URL}/consume"),build_reset_credits_headers(token,workspace)?,credit_id,request_id).await
 }

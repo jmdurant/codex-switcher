@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::Duration;
 
+use crate::auth::TokenUse;
 use crate::auth::{ensure_chatgpt_tokens_fresh, refresh_chatgpt_tokens};
 use crate::types::{
     AuthData, CreditStatusDetails, RateLimitDetails, RateLimitStatusPayload, RateLimitWindow,
@@ -149,7 +150,7 @@ pub async fn fetch_chatgpt_account_metadata(
 }
 
 async fn get_usage_with_chatgpt_auth(account: &StoredAccount) -> Result<UsageInfo> {
-    let fresh_account = ensure_chatgpt_tokens_fresh(account).await?;
+    let fresh_account = ensure_chatgpt_tokens_fresh(account, TokenUse::ApiRequest).await?;
     let (access_token, chatgpt_account_id) = extract_chatgpt_auth(&fresh_account)?;
 
     let response = send_chatgpt_usage_request_with_forbidden_retry(access_token, chatgpt_account_id).await?;
@@ -218,7 +219,7 @@ async fn parse_usage_response(
 }
 
 async fn warmup_with_chatgpt_auth(account: &StoredAccount) -> Result<()> {
-    let fresh_account = ensure_chatgpt_tokens_fresh(account).await?;
+    let fresh_account = ensure_chatgpt_tokens_fresh(account, TokenUse::ApiRequest).await?;
     let (access_token, chatgpt_account_id) = extract_chatgpt_auth(&fresh_account)?;
 
     let mut response = send_chatgpt_warmup_request(access_token, chatgpt_account_id, true).await?;

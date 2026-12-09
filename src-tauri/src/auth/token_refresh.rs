@@ -80,16 +80,32 @@ struct TokenRefreshUpdate {
     id_token_error: Option<anyhow::Error>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum TokenUse {
+    ApiRequest,
+    Login,
+}
+
+impl TokenUse {
+    fn needs_refresh(self, id_token: &str, access_token: &str, now: i64) -> bool {
+        match self {
+            Self::Login => chatgpt_tokens_need_refresh_at(id_token, access_token, now),
+            Self::ApiRequest => access_token.is_empty() || token_expired_or_near_expiry_at(access_token, now),
+        }
+    }
+}
+
 /// Ensure the account has non-expired ChatGPT OAuth tokens.
 /// Returns an updated account when a refresh was performed.
-pub async fn ensure_chatgpt_tokens_fresh(account: &StoredAccount) -> Result<StoredAccount> {
+pub(crate) async fn ensure_chatgpt_tokens_fresh(account: &StoredAccount, usage: TokenUse) -> Result<StoredAccount> {
     let _auth_guard = crate::auth::operation::lock_auth().await?;
-    ensure_chatgpt_tokens_fresh_locked(account).await
+    ensure_chatgpt_tokens_fresh_locked(account, usage).await
 }
 
 /// Ensure ChatGPT OAuth tokens are fresh while the caller holds AUTH_OPERATION_LOCK.
 pub(crate) async fn ensure_chatgpt_tokens_fresh_locked(
     account: &StoredAccount,
+    usage: TokenUse,
 ) -> Result<StoredAccount> {
     if matches!(account.auth_data, AuthData::ApiKey { .. }) {
         return Ok(account.clone());
@@ -106,12 +122,12 @@ pub(crate) async fn ensure_chatgpt_tokens_fresh_locked(
             access_token,
             ..
         } => {
-            if chatgpt_tokens_need_refresh_at(id_token, access_token, Utc::now().timestamp()) {
+            if usage.needs_refresh(id_token, access_token, Utc::now().timestamp()) {
                 println!(
                     "[Auth] OAuth token expired/near expiry for account {}, refreshing",
                     current.name
                 );
-                refresh_chatgpt_tokens_locked(&current).await
+                refresh_chatgpt_tokens_inner(&current, false, usage).await
             } else {
                 Ok(current)
             }
@@ -126,11 +142,7 @@ pub async fn refresh_chatgpt_tokens(account: &StoredAccount) -> Result<StoredAcc
     }
 
     let _auth_guard = crate::auth::operation::lock_auth().await?;
-    refresh_chatgpt_tokens_locked(account).await
-}
-
-async fn refresh_chatgpt_tokens_locked(account: &StoredAccount) -> Result<StoredAccount> {
-    refresh_chatgpt_tokens_inner(account, false).await
+    refresh_chatgpt_tokens_inner(account, false, TokenUse::ApiRequest).await
 }
 
 pub(crate) async fn refresh_host_managed_tokens(account: &StoredAccount) -> Result<StoredAccount> {
@@ -140,10 +152,10 @@ pub(crate) async fn refresh_host_managed_tokens(account: &StoredAccount) -> Resu
     if load_accounts()?.active_account_id.as_deref() != Some(account.id.as_str()) {
         anyhow::bail!("Host-managed account is no longer selected");
     }
-    refresh_chatgpt_tokens_inner(account, true).await
+    refresh_chatgpt_tokens_inner(account, true, TokenUse::Login).await
 }
 
-async fn refresh_chatgpt_tokens_inner(account: &StoredAccount, host_managed: bool) -> Result<StoredAccount> {
+async fn refresh_chatgpt_tokens_inner(account: &StoredAccount, host_managed: bool, usage: TokenUse) -> Result<StoredAccount> {
     let (current, is_active) = load_account_reconciling_live_auth(&account.id)?;
     let auth_before_refresh = read_current_auth()?;
     let owns_live_auth = auth_before_refresh.as_ref().and_then(|auth| {
@@ -155,7 +167,7 @@ async fn refresh_chatgpt_tokens_inner(account: &StoredAccount, host_managed: boo
 
     // Multiple API calls can fail with the same snapshot. Once another caller
     // (or Codex) replaces it, retry that replacement rather than rotating again.
-    if has_new_access_token(account, &current) && !chatgpt_tokens_need_refresh(&current) {
+    if has_new_access_token(account, &current) && !account_tokens_need_refresh(&current, usage) {
         return Ok(current);
     }
 
@@ -221,8 +233,10 @@ async fn refresh_chatgpt_tokens_inner(account: &StoredAccount, host_managed: boo
 
     // Refresh tokens can be single-use. Persist a rotated replacement before
     // reporting an unusable ID token, so a later retry can still recover.
-    if let Some(error) = next.id_token_error {
-        return Err(error);
+    if usage == TokenUse::Login {
+        if let Some(error) = next.id_token_error {
+            return Err(error);
+        }
     }
 
     // Re-read active state after the network request before touching auth.json.
@@ -297,14 +311,14 @@ pub async fn create_chatgpt_account_from_refresh_token(
     ))
 }
 
-fn chatgpt_tokens_need_refresh(account: &StoredAccount) -> bool {
+fn account_tokens_need_refresh(account: &StoredAccount, usage: TokenUse) -> bool {
     match &account.auth_data {
         AuthData::ApiKey { .. } => false,
         AuthData::ChatGPT {
             id_token,
             access_token,
             ..
-        } => chatgpt_tokens_need_refresh_at(id_token, access_token, Utc::now().timestamp()),
+        } => usage.needs_refresh(id_token, access_token, Utc::now().timestamp()),
     }
 }
 
@@ -415,7 +429,7 @@ async fn refresh_tokens_with_refresh_token(refresh_token: &str) -> Result<Refres
 #[cfg(test)]
 mod tests {
     use super::{
-        chatgpt_tokens_need_refresh, chatgpt_tokens_need_refresh_at, merge_refresh_response,
+        account_tokens_need_refresh, TokenUse, chatgpt_tokens_need_refresh_at, merge_refresh_response,
         reconcile_active_account_from_auth, resolve_refreshed_id_token, RefreshTokenResponse,
     };
     use crate::types::{AccountsStore, AuthData, AuthDotJson, StoredAccount, TokenData};
@@ -467,12 +481,12 @@ mod tests {
             *refresh_token = "replacement-refresh".into();
         }
         assert!(super::has_new_access_token(&original, &replacement));
-        assert!(!chatgpt_tokens_need_refresh(&replacement));
+        assert!(!account_tokens_need_refresh(&replacement, TokenUse::Login));
         // A genuinely expired replacement must still be refreshed.
         if let AuthData::ChatGPT { access_token, .. } = &mut replacement.auth_data {
             *access_token = jwt_with_exp(now - 3600);
         }
-        assert!(chatgpt_tokens_need_refresh(&replacement));
+        assert!(account_tokens_need_refresh(&replacement, TokenUse::Login));
     }
 
     fn jwt_with_exp(exp: i64) -> String {
@@ -498,6 +512,15 @@ mod tests {
             &access_token,
             now
         ));
+    }
+
+    #[test]
+    fn api_requests_only_require_a_usable_access_token() {
+        let now = 1_800_000_000;
+        let id = jwt_with_exp(now - 3600);
+        assert!(!TokenUse::ApiRequest.needs_refresh(&id, &jwt_with_exp(now + 3600), now));
+        assert!(TokenUse::ApiRequest.needs_refresh(&id, &jwt_with_exp(now + 30), now));
+        assert!(TokenUse::ApiRequest.needs_refresh(&id, "", now));
     }
 
     #[test]
@@ -578,13 +601,13 @@ mod tests {
             last_refresh: None,
         };
 
-        assert!(chatgpt_tokens_need_refresh(&account));
+        assert!(account_tokens_need_refresh(&account, TokenUse::Login));
         assert!(reconcile_active_account_from_auth(
             &mut store, &local_id, &auth
         ));
 
         account = store.accounts.remove(0);
-        assert!(!chatgpt_tokens_need_refresh(&account));
+        assert!(!account_tokens_need_refresh(&account, TokenUse::Login));
         let AuthData::ChatGPT { refresh_token, .. } = account.auth_data else {
             panic!("expected ChatGPT account");
         };
