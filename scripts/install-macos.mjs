@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { installExtensions } from "./install-extensions-macos.mjs";
+import { installExtensions } from "./install-extensions.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const identifier = "com.lampese.codex-switcher";

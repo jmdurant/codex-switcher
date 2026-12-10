@@ -35,6 +35,8 @@ struct IdeBridgeRequest {
     #[serde(default)]
     continue_codex_after_switch: bool,
     #[serde(default)]
+    continue_provider_after_switch: bool,
+    #[serde(default)]
     continue_claude_session: Option<Uuid>,
 }
 
@@ -290,6 +292,7 @@ pub async fn prepare_ide_resume(tool: String) -> Result<IdeResumePreparation, St
         completed_at_ms: None,
         claude_quota_handoff: false,
         continue_codex_after_switch: false,
+        continue_provider_after_switch: false,
         continue_claude_session: None,
     };
     let request_path = root.join("requests").join(format!("{request_id}.json"));
@@ -335,8 +338,10 @@ pub async fn prepare_ide_resume(tool: String) -> Result<IdeResumePreparation, St
 pub async fn complete_ide_resume(
     request_id: String,
     resume: bool,
+    agy_auto_switched: Option<bool>,
 ) -> Result<IdeResumeCompletion, String> {
-    complete_ide_resume_internal(&request_id, resume, true).await
+    let handoff = if agy_auto_switched == Some(true) { SwitchHandoff::Agy } else { SwitchHandoff::None };
+    finish_ide_resume(&request_id, resume, true, handoff).await
 }
 
 pub(crate) async fn complete_ide_resume_internal(
@@ -350,6 +355,7 @@ pub(crate) async fn complete_ide_resume_internal(
 pub(super) enum SwitchHandoff {
     None,
     Codex,
+    Agy,
     Claude { reporter: Option<Uuid> },
 }
 
@@ -376,6 +382,8 @@ pub(super) async fn finish_ide_resume(
     request.phase = if resume { "ready" } else { "cancelled" }.to_string();
     request.continue_codex_after_switch = resume && request.tool == "codex" && matches!(handoff, SwitchHandoff::Codex);
     request.claude_quota_handoff = resume && request.tool == "claude" && matches!(handoff, SwitchHandoff::Claude { .. });
+    request.continue_provider_after_switch = request.claude_quota_handoff
+        || (resume && request.tool == "agy" && matches!(handoff, SwitchHandoff::Agy));
     request.continue_claude_session = match handoff {
         SwitchHandoff::Claude { reporter } if request.claude_quota_handoff => reporter,
         _ => None,

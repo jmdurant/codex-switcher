@@ -70,6 +70,7 @@ export interface BridgeRequest {
   phase: "prepare" | "ready" | "cancelled";
   createdAtMs: number;
   continueCodexAfterSwitch?: boolean;
+  continueProviderAfterSwitch?: boolean;
   claudeQuotaHandoff?: boolean;
   continueClaudeSession?: string;
   completedAtMs?: number | null;

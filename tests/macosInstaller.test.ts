@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, symlinkSync, rmSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 // @ts-ignore Installer is a Node script, outside the frontend TypeScript build.
-import { discoverEditors, enableTerminalOutputApi } from "../scripts/install-extensions-macos.mjs";
+import { discoverEditors, enableTerminalOutputApi } from "../scripts/install-extensions.mjs";
 
 test("enables the companion output API while preserving existing JSONC settings and a recovery copy", () => {
   const root = mkdtempSync(join(tmpdir(), "switcher argv "));
@@ -43,4 +43,22 @@ test("finds editor CLIs in app paths with spaces and skips the standalone Antigr
       finally { rmSync(alias); }
     }
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("Linux discovers VS Code and uses the Antigravity CLI beside its Electron binary", async () => {
+  const { discoverLinuxEditors } = await import("../scripts/install-extensions.mjs");
+  if (process.platform !== "linux") return;
+  const root = mkdtempSync(join(tmpdir(), "switcher linux "));
+  try {
+    const bin = join(root, "bin");
+    const app = join(root, "editor");
+    mkdirSync(bin);
+    mkdirSync(join(app, "bin"), {recursive:true});
+    const cli = join(app, "bin", "antigravity-ide");
+    for (const file of [join(bin,"code"), join(app,"antigravity-ide"), cli]) {
+      writeFileSync(file, "", { mode: 0o755 });
+    }
+    symlinkSync(join(app,"antigravity-ide"), join(bin,"antigravity-ide"));
+    assert.deepEqual(discoverLinuxEditors(bin).map(editor => editor.cli), [join(bin,"code"), cli]);
+  } finally { rmSync(root, {recursive:true, force:true}); }
 });

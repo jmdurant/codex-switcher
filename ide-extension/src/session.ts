@@ -189,7 +189,7 @@ export function yoloFromCommand(commandLine: string): boolean | undefined {
   return mode;
 }
 
-export function resumeInvocation(tool: ResumeTool, sessionId?: string, yolo?: boolean, launch?: ResumeLaunch, claudeCopyId?: string, continueCopy = true): ResumeInvocation {
+export function resumeInvocation(tool: ResumeTool, sessionId?: string, yolo?: boolean, launch?: ResumeLaunch, claudeCopyId?: string, continueCopy = true, continueAgy = false): ResumeInvocation {
   if (sessionId !== undefined && !UUID.test(sessionId)) throw new Error("Invalid session ID.");
   if (claudeCopyId !== undefined && (tool !== "claude" || !sessionId || !UUID.test(claudeCopyId) || claudeCopyId.toLowerCase() === sessionId.toLowerCase())) {
     throw new Error("Invalid Claude copy destination.");
@@ -199,6 +199,7 @@ export function resumeInvocation(tool: ResumeTool, sessionId?: string, yolo?: bo
   if (tool !== "codex") {
     const args = sessionId ? [tool === "agy" ? "--conversation" : "--resume", sessionId] : ["--continue"];
     if (launch) args.push(...checkedLaunchArgs(launch, providerOptions[tool], providerFlags[tool]));
+    if (tool === "agy" && sessionId && continueAgy) args.push("--prompt-interactive", "continue");
     if (claudeCopyId) {
       args.push("--fork-session", "--session-id", claudeCopyId);
       if (continueCopy) args.push("Continue");
@@ -222,6 +223,7 @@ export function providerLaunch(tokens: readonly string[], tool: "claude" | "agy"
     const token = tokens[index];
     const option = token.split("=")[0];
     const inline = token.includes("=") ? token.slice(option.length + 1) : undefined;
+    if (tool === "agy" && token === "--prompt-interactive" && index === tokens.length - 2 && tokens[index + 1] === "continue") break;
     if (tool === "claude" && token === "--fork-session") continue;
     if (tool === "claude" && token === "Continue" && index === tokens.length - 1 && tokens.includes("--fork-session")) continue;
     if (["--continue", "-c"].includes(option) && inline === undefined) continue;

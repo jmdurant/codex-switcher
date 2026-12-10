@@ -68,13 +68,15 @@ export async function prepareIdeResume(
 
 export async function completeIdeResume(
   preparation: IdeResumePreparation | null,
-  resume: boolean
+  resume: boolean,
+  agyAutoSwitched = false
 ): Promise<IdeResumeCompletion | null> {
   if (!preparation?.requestId || !isTauriRuntime()) return null;
   try {
     return await invokeBackend<IdeResumeCompletion>("complete_ide_resume", {
       requestId: preparation.requestId,
       resume,
+      agyAutoSwitched,
     });
   } catch (error) {
     console.warn("IDE resume completion failed", error);

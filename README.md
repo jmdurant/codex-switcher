@@ -154,10 +154,14 @@ directory. If Antigravity must close for the credential change, the switcher
 can reopen it so the extension can restore the terminal.
 
 ```bash
-pnpm --dir ide-extension run package
-code --install-extension ide-extension/ai-account-switcher-resume.vsix --force
-antigravity-ide --install-extension ide-extension/ai-account-switcher-resume.vsix --force
+pnpm install:extensions
 ```
+
+On Linux and macOS this command installs the companion in detected editors and
+enables automatic installation after future companion builds from this checkout
+(`pnpm --dir ide-extension run package`). To turn this off, run
+`node scripts/install-extensions.mjs --disable-auto`. On Windows, package
+the VSIX and use the editor's **Install from VSIX** command.
 
 Packaging works on macOS/Linux with `zip` installed (included with macOS), and
 on Windows with PowerShell. The editor CLI must be available on your `PATH`.
@@ -374,8 +378,9 @@ tracking enabled. The alternative needs positive quota in both windows from a
 report no older than five minutes. With companion 0.2.41 or later, the switcher captures and closes linked Claude
 terminals, activates the selected login, and opens each conversation as a copy
 under that account. This shares the history, including files Claude read, with
-the incoming account. The session that reported exhaustion receives `Continue`
-automatically. Other linked copies open without a new prompt. Standalone Claude
+the incoming account. With companion 0.2.45 and the matching desktop build, each resumed Claude copy receives
+`Continue`. Each captured agy conversation resumed after an automatic switch receives
+`--prompt-interactive continue`. Standalone Claude
 processes must exit before switching.
 
 On Linux, Claude Code can receive an advance warning when an active window reaches

@@ -112,6 +112,8 @@ async fn exchange_code_for_tokens(
 
     let resp = client
         .post(format!("{issuer}/oauth/token"))
+        // A timeout can follow a successful exchange. Never replay the single-use code.
+        .timeout(Duration::from_secs(25))
         .header("Content-Type", "application/x-www-form-urlencoded")
         .body(body)
         .send()

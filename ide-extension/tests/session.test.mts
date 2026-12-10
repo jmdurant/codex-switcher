@@ -136,3 +136,11 @@ test("Claude handoff channel stays enabled on the resumed copy", () => {
   const launch = launchFromCommand('claude --mcp-config "/tmp/channel config.json" --dangerously-load-development-channels server:account_handoff');
   assert.deepEqual(resumeInvocation("claude", "01991234-1234-7123-8123-123456789abc", undefined, launch).args.slice(2), args);
 });
+
+test("recapturing an agy auto-resume drops the previous follow-up before routing the next switch", () => {
+  const id = "01991234-1234-7123-8123-123456789abc";
+  const launch = launchFromCommand(`agy --conversation ${id} --model gemini --prompt-interactive continue`);
+  assert.deepEqual(resumeInvocation("agy", id, undefined, launch).args, ["--conversation", id, "--model", "gemini"]);
+  assert.deepEqual(resumeInvocation("agy", id, undefined, launch, undefined, false, true).args,
+    ["--conversation", id, "--model", "gemini", "--prompt-interactive", "continue"]);
+});

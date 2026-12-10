@@ -57,7 +57,7 @@ import { normalizeAutoQuotaPolicy } from "./lib/quotaOptions";
 import "./App.css";
 
 const AUTO_WARMUP_CHECK_INTERVAL_MS = 30 * 1000;
-const AUTO_WARMUP_RETRY_BACKOFF_MS = 60 * 1000;
+
 const LIMIT_FULL_THRESHOLD = 99.5;
 const ACCOUNT_SEARCH_THRESHOLD = 8;
 const SWITCH_ACCOUNT_BLOCKED_EVENT = "switch-account-blocked";
@@ -318,7 +318,7 @@ function App() {
   const autoWarmupAccountIdsRef = useRef(autoWarmupAccountIds);
   const autoWarmupLedgerRef = useRef(autoWarmupLedger);
   const autoWarmupRunningIdsRef = useRef(autoWarmupRunningIds);
-  const autoWarmupRetryAfterRef = useRef<Record<string, number>>({});
+  const autoWarmupRetryRef = useRef<Record<string, { delay: number; after: number }>>({});
   const timedWarmupRunningRef = useRef(timedWarmupRunning);
   // Tracks the last calendar date (YYYY-MM-DD) each scheduled time fired on,
   // so each time triggers at most once per day.
@@ -379,9 +379,9 @@ function App() {
       return Object.keys(next).length === Object.keys(prev).length ? prev : next;
     });
 
-    for (const accountId of Object.keys(autoWarmupRetryAfterRef.current)) {
+    for (const accountId of Object.keys(autoWarmupRetryRef.current)) {
       if (!validAccountIds.has(accountId)) {
-        delete autoWarmupRetryAfterRef.current[accountId];
+        delete autoWarmupRetryRef.current[accountId];
       }
     }
   }, [accounts, error, loading]);
@@ -759,7 +759,7 @@ function App() {
 
   const markSuccessfulWarmup = useCallback(
     (accountId: string, timestamp = Date.now(), window?: AutoWarmupWindow) => {
-      delete autoWarmupRetryAfterRef.current[accountId];
+      delete autoWarmupRetryRef.current[accountId];
       setAutoWarmupLedger((prev) => ({
         ...prev,
         [accountId]: {
@@ -1026,8 +1026,8 @@ function App() {
   );
 
   const backOffAutoWarmupRetry = useCallback((accountId: string) => {
-    autoWarmupRetryAfterRef.current[accountId] =
-      Date.now() + AUTO_WARMUP_RETRY_BACKOFF_MS;
+    const delay = Math.min((autoWarmupRetryRef.current[accountId]?.delay ?? 30_000) * 2, 30 * 60_000);
+    autoWarmupRetryRef.current[accountId] = { delay, after: Date.now() + delay };
   }, []);
 
   const runAutoWarmupForAccount = useCallback(
@@ -1038,6 +1038,10 @@ function App() {
         let freshUsage: UsageInfo;
         try {
           freshUsage = await refreshSingleUsage(accountId);
+          if (freshUsage.error) {
+            backOffAutoWarmupRetry(accountId);
+            return;
+          }
         } catch (err) {
           console.error("Auto warm-up usage refresh failed:", err);
           backOffAutoWarmupRetry(accountId);
@@ -1046,7 +1050,10 @@ function App() {
 
         if (staggerModeRef.current && hasFiveHourWindow({usage:freshUsage} as AccountWithUsage)) return;
         const window = getDueAutoWarmupForAccount(accountId, freshUsage);
-        if (!window) return;
+        if (!window) {
+          delete autoWarmupRetryRef.current[accountId];
+          return;
+        }
 
         await warmupAccount(accountId);
         markSuccessfulWarmup(accountId, Date.now(), window);
@@ -1088,10 +1095,11 @@ function App() {
           autoWarmupAllEnabled || autoWarmupAccountIdsRef.current.has(account.id);
         if (!autoEnabled || autoWarmupRunningIdsRef.current.has(account.id)) continue;
 
-        const retryAfter = autoWarmupRetryAfterRef.current[account.id];
+        const retryAfter = autoWarmupRetryRef.current[account.id]?.after;
         if (retryAfter && Date.now() < retryAfter) continue;
 
-        if (!getDueAutoWarmupForAccount(account.id, account.usage)) continue;
+        const retryFailedCheck = retryAfter && account.usage?.error;
+        if (!retryFailedCheck && !getDueAutoWarmupForAccount(account.id, account.usage)) continue;
 
         void runAutoWarmupForAccount(account.id, account.name);
       }

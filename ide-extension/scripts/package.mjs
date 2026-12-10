@@ -36,3 +36,8 @@ if (process.platform === "win32") {
     rmSync(temporaryOutput, { force: true });
   }
 }
+
+if (process.env.SWITCHER_SKIP_EDITOR_INSTALL !== "1") {
+  const { installAfterPackaging } = await import("../../scripts/install-extensions.mjs");
+  installAfterPackaging();
+}

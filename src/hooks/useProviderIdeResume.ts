@@ -29,7 +29,7 @@ export function useProviderIdeResume(tool: "claude" | "agy") {
     capture.current = null;
     window.clearTimeout(expiry.current);
     setPendingManual(false);
-    return completeIdeResume(pending?.resume ?? null, resume);
+    return completeIdeResume(pending?.resume ?? null, resume, resume && tool === "agy" && pending?.key === "auto");
   };
   useEffect(() => () => window.clearTimeout(expiry.current), []);
 

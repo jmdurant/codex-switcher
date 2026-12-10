@@ -8,7 +8,7 @@ import type {
   WarmupSummary,
   ImportAccountsSummary,
 } from "../types";
-import { invokeBackend, isTauriRuntime, type FileSource } from "../lib/platform";
+import { invokeBackend, type FileSource } from "../lib/platform";
 import { readUsageRefreshIntervalMs } from "../lib/autoWarmup";
 
 export function useAccounts(usageRefreshIntervalMs?: number) {
@@ -81,12 +81,6 @@ export function useAccounts(usageRefreshIntervalMs?: number) {
     }),
     []
   );
-
-  // Successful reads update the native tray in get_usage. Forward frontend errors too.
-  const reportUsageToTray = useCallback((usages: UsageInfo[]) => {
-    if (!isTauriRuntime() || usages.length === 0) return;
-    void invokeBackend("report_usage", { usages }).catch(() => {});
-  }, []);
 
   const loadAccounts = useCallback(async (preserveUsage = false) => {
     try {
@@ -199,7 +193,6 @@ export function useAccounts(usageRefreshIntervalMs?: number) {
 
         const failedUsage = Array.from(usageResults.values()).filter((usage) => usage.error);
         if (failedUsage.length > 0) {
-          reportUsageToTray(failedUsage);
           for (const usage of failedUsage) if (usage.error) errors.push(usage.error);
         }
         if (errors.length > 0) throw new Error([...new Set(errors)].join("\n"));
@@ -210,7 +203,7 @@ export function useAccounts(usageRefreshIntervalMs?: number) {
         activeUsageRefreshes.current--;
       }
     },
-    [buildUsageError, loadAccounts, refreshStats, reportUsageToTray]
+    [buildUsageError, loadAccounts, refreshStats]
   );
 
   const refreshSingleUsage = useCallback(async (

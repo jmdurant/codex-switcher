@@ -1,3 +1,5 @@
+import { useEffect, useState } from "react";
+import { lastReportedLabel, quotaReading, usageFailureLabel, type QuotaReading } from "../lib/usageDisplay";
 import type { UsageInfo } from "../types";
 
 interface UsageBarProps {
@@ -85,7 +87,13 @@ function RateLimitBar({
   );
 }
 
-export function UsageBar({ usage, loading }: UsageBarProps) {
+export function UsageBar({ usage: latest, loading }: UsageBarProps) {
+  const [reading, setReading] = useState<QuotaReading>();
+  useEffect(() => {
+    if (latest) setReading(previous => quotaReading(latest, previous));
+  }, [latest]);
+  const cached = latest?.error && reading?.usage.account_id === latest.account_id ? reading : undefined;
+  const usage = cached?.usage ?? latest;
   if (loading && !usage) {
     return (
       <div className="space-y-2">
@@ -110,7 +118,7 @@ export function UsageBar({ usage, loading }: UsageBarProps) {
   if (usage.error) {
     return (
       <div className="text-xs text-gray-400 dark:text-gray-500 italic py-1">
-        {usage.error}
+        {usageFailureLabel(usage.error)}
       </div>
     );
   }
@@ -121,13 +129,14 @@ export function UsageBar({ usage, loading }: UsageBarProps) {
   if (!hasPrimary && !hasSecondary) {
     return (
       <div className="text-xs text-gray-400 dark:text-gray-500 italic py-1">
-        No rate limit data
+        {latest?.error ? usageFailureLabel(latest.error) : "No rate limit data"}
       </div>
     );
   }
 
   return (
     <div className="space-y-2">
+      {cached && latest?.error && <div className="text-xs">{usageFailureLabel(latest.error)} · {lastReportedLabel(cached)}</div>}
       {hasPrimary && (
         <RateLimitBar
           label="5h Limit"

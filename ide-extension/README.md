@@ -165,8 +165,10 @@ An unidentified Codex session is excluded from capture regardless of the goal
 continuation setting. For Claude Code and `agy`, the desktop captures the
 integrated terminal before exit and resumes it after the account switch succeeds.
 After a successful Claude quota switch, the companion adds `--fork-session` and
-assigns a new session ID to each copy. It submits `Continue` to the session that
-reported exhaustion and checks the new ID against Claude’s live terminal registration.
+assigns a new session ID to each copy. With companion 0.2.45 and a matching desktop build, each copy receives `Continue`.
+The extension checks the new ID against Claude’s live terminal registration. After
+a successful agy auto-switch, the captured conversation receives an interactive
+`continue` prompt through the agy CLI.
 Manual switches and rollback use the ordinary resume command.
 The extension uses `claude --resume <id>` or `agy --conversation <id>` when it
 has the ID. When the ID is unknown, choose the conversation manually after switching. Start the CLI after shell integration is active.
@@ -236,15 +238,16 @@ screen before extension activation is not assumed observable and may still
 need manual dismissal. This cleanup has automated integration coverage; its
 Escape behavior still needs a live check against the installed CLI.
 
-- After a successful Codex account switch, a captured conversation with no goal
-  reopens in its own terminal. For up to one minute the companion checks for an empty Codex composer and unchanged turn history before submitting `continue` once. It logs when it observes a new turn.
-  The extension checks for a goal at capture and again before relaunch. Restoring
-  a terminal after a failed switch reopens the ordinary conversation without a prompt.
-- Capture only goals that are `active` or `usageLimited`, with remaining budget.
-- Leave previously paused, blocked, completed, and budget-limited goals stopped.
-- Read the goal again before relaunch and before continuation. A changed goal,
-  changed budget, exhausted budget, mismatched workspace, or unavailable API
-  prevents automatic continuation. A goal paused before relaunch stays paused.
+- After a successful Codex account switch, the companion watches the reopened
+  session for up to one minute. At a verified empty composer it submits
+  `/goal resume` for an eligible captured goal, or `continue` for ordinary
+  conversation recovery. Goal lookup failure also uses the ordinary path.
+  A recognized goal-resume dialog can be confirmed directly. The dialog and
+  composer paths share a single submission. A draft or an already-started turn
+  prevents the composer submission.
+- Goal-specific recovery checks the captured goal identity, state and budget.
+  The desktop goal preference controls goal commands. Ordinary continuation
+  remains available after a successful switch when that preference is off.
 - Wait for the original shell execution to finish before issuing the resume
   command. Do not type a shell command into a terminal still executing something.
 - After exact resume, recognize the goal-specific paused-goal choice or paused /

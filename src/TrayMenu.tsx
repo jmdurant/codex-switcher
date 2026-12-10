@@ -1,3 +1,4 @@
+import { lastReportedLabel, quotaReading, usageFailureLabel, type QuotaReading } from "./lib/usageDisplay";
 import { runWithConcurrency } from "./lib/accountRefresh";
 import { claudeWindowRemaining } from "./lib/claudeQuota";
 import { subscribeToTauriEvents } from "./lib/tauriEvents";
@@ -174,10 +175,10 @@ function sumDailyTokens(stats: AccountUsageStats, days: number): number {
   return stats.daily.reduce((total, day) => (keys.has(day.date) ? total + day.tokens : total), 0);
 }
 
-function retainUsageForAccounts(
-  usageById: Record<string, UsageInfo>,
+function retainUsageForAccounts<T>(
+  usageById: Record<string, T>,
   accounts: AccountInfo[]
-): Record<string, UsageInfo> {
+): Record<string, T> {
   return Object.fromEntries(
     accounts.flatMap((account) =>
       usageById[account.id] ? [[account.id, usageById[account.id]]] : []
@@ -190,12 +191,13 @@ function TrayMenu() {
   const [loading, setLoading] = useState(true);
   const [switchingId, setSwitchingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [readings, setReadings] = useState<Record<string, QuotaReading>>({});
   const [usageById, setUsageById] = useState<Record<string, UsageInfo>>({});
   const [activeStats, setActiveStats] = useState<AccountUsageStats | null>(null);
   const refreshRunning = useRef(false);
   const refreshQueued = useRef(false);
   const [agyUsage, setAgyUsage] = useState<AgyUsageInfo | null>(null);
-  const [agyAccounts, setAgyAccounts] = useState<AntigravityAccountInfo[]>([]);
+  const [agyAccounts, setAgyAccounts] = useState<(AntigravityAccountInfo & { savedUsage: AgyUsageInfo | null })[]>([]);
   const [antigravityUsage, setAntigravityUsage] = useState<AntigravityUsageInfo | null>(null);
   const [claudeState, setClaudeState] = useState<ClaudeState | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -208,6 +210,8 @@ function TrayMenu() {
         const usage = await invokeBackend<UsageInfo>("get_usage", {
           accountId: account.id,
         });
+        const reading = quotaReading(usage);
+        if (reading) setReadings(prev => ({ ...prev, [account.id]: reading }));
         setUsageById((prev) => ({ ...prev, [account.id]: usage }));
       } catch (err) {
         setUsageById((prev) => ({
@@ -253,7 +257,14 @@ function TrayMenu() {
       invokeBackend<AntigravityAccountInfo[]>("list_antigravity_accounts").catch(() => []),
     ]);
     setAgyUsage(agy);
-    setAgyAccounts(accounts.filter(account => account.agy_cli));
+    const rows = await Promise.all(accounts.filter(account => account.agy_cli).map(async account => {
+      const active = agy?.email ? account.email?.toLowerCase() === agy.email.toLowerCase() : account.is_active;
+      const saved = active ? null : await invokeBackend<{ usage: AgyUsageInfo } | null>(
+        "get_saved_agy_quota", { accountId: account.id },
+      ).catch(() => null);
+      return { ...account, savedUsage: saved?.usage ?? null };
+    }));
+    setAgyAccounts(rows);
     try {
       setAntigravityUsage(await invokeBackend<AntigravityUsageInfo>("get_antigravity_usage"));
     } catch {
@@ -289,6 +300,7 @@ function TrayMenu() {
         try {
           const list = await invokeBackend<AccountInfo[]>("list_accounts");
           setAccounts(list);
+          setReadings(previous => retainUsageForAccounts(previous, list));
           setUsageById(previous => retainUsageForAccounts(previous, list));
           setError(null);
           setLoading(false);
@@ -376,7 +388,8 @@ function TrayMenu() {
 
   const agyRows: TrayAccount[] = agyAccounts.map(account => {
     const active = agyUsage?.email ? account.email?.toLowerCase() === agyUsage.email.toLowerCase() : account.is_active;
-    return { id: account.id, name: account.name, active, quota: active ? agyQuota(agyUsage) : "",
+    const quota = agyQuota(active ? agyUsage : account.savedUsage);
+    return { id: account.id, name: account.name, active, quota: quota && !active ? quota + " (last reported)" : quota,
       onSelect: active ? undefined : () => void selectProvider("agy", account.id) };
   });
   if (agyUsage && !agyRows.some(row => row.active)) {
@@ -426,6 +439,21 @@ function TrayMenu() {
         </button>
       </div>
 
+      <div className="flex items-center gap-1 border-b border-gray-100 p-1.5 dark:border-gray-800">
+        <button
+          onClick={() => void invokeBackend("open_main_window")}
+          className="flex-1 rounded-lg px-2 py-1.5 text-left text-sm transition-colors hover:bg-gray-100 dark:hover:bg-gray-800"
+        >
+          Open AI Account Switcher
+        </button>
+        <button
+          onClick={() => void invokeBackend("open_codex_app")}
+          className="rounded-lg px-2 py-1.5 text-sm text-gray-500 transition-colors hover:bg-gray-100 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-gray-100"
+        >
+          Open Codex
+        </button>
+      </div>
+
       <div className="flex-1 overflow-y-auto p-1.5">
         <strong className="block px-2 text-xs">Codex</strong>
         {loading ? (
@@ -442,7 +470,9 @@ function TrayMenu() {
             .sort((a, b) => compareAccountAvailability(a, b, usageById[a.id], usageById[b.id]))
             .map((account, idx, sorted) => {
             const plan = formatPlan(account.plan_type);
-            const usage = usageById[account.id];
+            const latest = usageById[account.id];
+            const cached = latest?.error ? readings[account.id] : undefined;
+            const usage = cached?.usage ?? latest;
             const stats = activeStats?.account_id === account.id ? activeStats : null;
             const windows =
               usage && !usage.error
@@ -501,6 +531,7 @@ function TrayMenu() {
                       </span>
                     )}
                   </span>
+                  {cached && latest?.error && <span className="block text-xs">{usageFailureLabel(latest.error)} · {lastReportedLabel(cached)}</span>}
                   {windows.length > 0 ? (
                     <span className="mt-1.5 block space-y-1.5">
                       {windows.map((w) => {
@@ -539,7 +570,7 @@ function TrayMenu() {
                     </span>
                   ) : usage?.error ? (
                     <span className="block truncate text-xs text-red-500 dark:text-red-400">
-                      Usage unavailable
+                      {usageFailureLabel(usage.error)}
                     </span>
                   ) : account.email ? (
                     <span className="block truncate text-xs text-gray-500 dark:text-gray-400">
@@ -611,19 +642,7 @@ function TrayMenu() {
         </div>
       )}
 
-      <div className="flex items-center gap-1 border-t border-gray-100 p-1.5 dark:border-gray-800">
-        <button
-          onClick={() => void invokeBackend("open_main_window")}
-          className="flex-1 rounded-lg px-2 py-1.5 text-left text-sm transition-colors hover:bg-gray-100 dark:hover:bg-gray-800"
-        >
-          Open AI Account Switcher
-        </button>
-        <button
-          onClick={() => void invokeBackend("open_codex_app")}
-          className="rounded-lg px-2 py-1.5 text-sm text-gray-500 transition-colors hover:bg-gray-100 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-gray-100"
-        >
-          Open Codex
-        </button>
+      <div className="flex justify-end border-t border-gray-100 p-1.5 dark:border-gray-800">
         <button
           onClick={() => void invokeBackend("quit_app")}
           className="rounded-lg px-2 py-1.5 text-sm text-gray-500 transition-colors hover:bg-gray-100 hover:text-red-600 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-red-400"

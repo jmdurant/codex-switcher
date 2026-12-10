@@ -28,7 +28,27 @@ use crate::{
 use crate::auth::{get_live_antigravity_usage, AntigravityUsageInfo};
 use crate::auth::antigravity_cli::{AgyQuotaGroup, AgyUsageInfo};
 
-static TRAY_USAGE: LazyLock<Mutex<HashMap<String, UsageInfo>>> =
+#[derive(Clone)]
+struct TrayReading {
+    usage: UsageInfo,
+    checked_at: chrono::DateTime<chrono::Local>,
+}
+
+impl TrayReading {
+    fn update(&mut self, mut latest: UsageInfo) {
+        if latest.error.is_some() {
+            latest.primary_used_percent = self.usage.primary_used_percent;
+            latest.primary_window_minutes = self.usage.primary_window_minutes;
+            latest.secondary_used_percent = self.usage.secondary_used_percent;
+            latest.secondary_window_minutes = self.usage.secondary_window_minutes;
+        } else {
+            self.checked_at = chrono::Local::now();
+        }
+        self.usage = latest;
+    }
+}
+
+static TRAY_USAGE: LazyLock<Mutex<HashMap<String, TrayReading>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static TRAY_SWITCH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static TRAY_SWITCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -44,7 +64,7 @@ static AGY_USAGE: Mutex<AgyTrayUsage> = Mutex::new(AgyTrayUsage {
 struct AgyTrayUsage {
     generation: u64,
     report: Option<Result<AgyUsageInfo, ()>>,
-    accounts: Vec<crate::auth::AntigravityAccountInfo>,
+    accounts: Vec<(crate::auth::AntigravityAccountInfo, Option<AgyUsageInfo>)>,
 }
 static CLAUDE_USAGE: LazyLock<Mutex<Option<crate::auth::claude::ClaudeState>>> =
     LazyLock::new(|| Mutex::new(None));
@@ -121,13 +141,21 @@ pub fn ingest_usage<R: Runtime>(app: &AppHandle<R>, usages: Vec<UsageInfo>) {
     let mut changed = false;
     for usage in usages {
         changed |= cache.get(&usage.account_id).is_none_or(|prev| {
-            prev.error.is_some() != usage.error.is_some()
-                || prev.primary_used_percent != usage.primary_used_percent
-                || prev.primary_window_minutes != usage.primary_window_minutes
-                || prev.secondary_used_percent != usage.secondary_used_percent
-                || prev.secondary_window_minutes != usage.secondary_window_minutes
+            if usage.error.is_some() {
+                return prev.usage.error.is_none();
+            }
+            prev.usage.error.is_some()
+                || prev.usage.primary_used_percent != usage.primary_used_percent
+                || prev.usage.primary_window_minutes != usage.primary_window_minutes
+                || prev.usage.secondary_used_percent != usage.secondary_used_percent
+                || prev.usage.secondary_window_minutes != usage.secondary_window_minutes
         });
-        cache.insert(usage.account_id.clone(), usage);
+        match cache.entry(usage.account_id.clone()) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => entry.get_mut().update(usage),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(TrayReading { usage, checked_at: chrono::Local::now() });
+            }
+        }
     }
     drop(cache);
     if changed {
@@ -262,6 +290,9 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>, store: &AccountsStore) -> tauri::R
     }
     let menu = Menu::new(app)?;
 
+    menu.append(&MenuItemBuilder::with_id(OPEN_ITEM_ID, "Open AI Account Switcher").build(app)?)?;
+    menu.append(&MenuItemBuilder::with_id(OPEN_CODEX_ITEM_ID, "Open Codex").build(app)?)?;
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
     menu.append(&MenuItemBuilder::with_id("codex:manage", "Codex").build(app)?)?;
     if store.accounts.is_empty() {
         menu.append(
@@ -305,8 +336,6 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>, store: &AccountsStore) -> tauri::R
     append_dock_settings_menu(app, &menu)?;
     #[cfg(target_os = "macos")]
     menu.append(&PredefinedMenuItem::separator(app)?)?;
-    menu.append(&MenuItemBuilder::with_id(OPEN_ITEM_ID, "Open AI Account Switcher").build(app)?)?;
-    menu.append(&MenuItemBuilder::with_id(OPEN_CODEX_ITEM_ID, "Open Codex").build(app)?)?;
     menu.append(&MenuItemBuilder::with_id(QUIT_ITEM_ID, "Quit").build(app)?)?;
     Ok(menu)
 }
@@ -496,7 +525,7 @@ fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
 fn active_session_title(active_account_id: Option<&str>) -> Option<String> {
     let active_account_id = active_account_id?;
     let cache = TRAY_USAGE.lock().ok()?;
-    let usage = cache.get(active_account_id)?;
+    let usage = &cache.get(active_account_id)?.usage;
     session_remaining_title(
         usage.primary_used_percent.or(usage.secondary_used_percent),
         usage.error.is_some(),
@@ -519,7 +548,7 @@ fn active_usage_title(active_account_id: Option<&str>) -> String {
     let usage = TRAY_USAGE
         .lock()
         .ok()
-        .and_then(|cache| cache.get(active_account_id).cloned());
+        .and_then(|cache| cache.get(active_account_id).map(|reading| reading.usage.clone()));
 
     match usage {
         Some(usage) if usage.error.is_none() => usage_title(
@@ -591,12 +620,10 @@ fn usage_suffix(account_id: &str) -> String {
     let Ok(cache) = TRAY_USAGE.lock() else {
         return String::new();
     };
-    let Some(usage) = cache.get(account_id) else {
+    let Some(reading) = cache.get(account_id) else {
         return String::new();
     };
-    if usage.error.is_some() {
-        return String::new();
-    }
+    let usage = &reading.usage;
 
     let mut parts = Vec::new();
     if let Some(remaining) = session_remaining_title(usage.primary_used_percent, false) {
@@ -612,6 +639,10 @@ fn usage_suffix(account_id: &str) -> String {
         }
     }
 
+    if usage.error.is_some() {
+        if parts.is_empty() { return "  —  Quota unavailable".into(); }
+        parts.push(format!("(last reported {})", reading.checked_at.format("%b %d %H:%M")));
+    }
     if parts.is_empty() {
         String::new()
     } else {
@@ -668,7 +699,7 @@ fn poll_active_account_usage<R: Runtime>(app: AppHandle<R>) {
             match tauri::async_runtime::block_on(get_account_usage(&account)) {
                 // Keep the last known title on transient fetch errors.
                 Ok(usage) => ingest_usage(&app, vec![usage]),
-                Err(error) => eprintln!("Failed to poll usage for tray title: {error}"),
+                Err(error) => ingest_usage(&app, vec![UsageInfo::error(account.id, error.to_string())]),
             }
         }
 
@@ -772,25 +803,28 @@ fn append_agy_usage<R: Runtime>(app: &AppHandle<R>, menu: &Menu<R>) -> tauri::Re
     let usage = cache.as_ref().and_then(|cache| cache.report.as_ref()).and_then(|report| report.as_ref().ok());
     let email = usage.and_then(|report| report.email.as_deref());
     if let Some(cache) = cache.as_ref() {
-        let mut accounts: Vec<_> = cache.accounts.iter().map(|account| {
+        let mut accounts: Vec<_> = cache.accounts.iter().map(|(account, saved)| {
             let active = email.map_or(account.is_active, |live| account.email.as_deref().is_some_and(|saved| live.eq_ignore_ascii_case(saved)));
-            (account, active)
+            (account, active, saved.as_ref())
         }).collect();
-        accounts.sort_by_key(|(_, active)| !active);
+        accounts.sort_by_key(|(_, active, _)| !active);
         let mut after_active = false;
-        if !accounts.iter().any(|(_, active)| *active) {
+        if !accounts.iter().any(|(_, active, _)| *active) {
             if let Some(report) = usage {
                 let label = agy_account_label(email.unwrap_or("Current login"), Some(report));
                 menu.append(&CheckMenuItemBuilder::with_id("agy:manage:current", menu_label(&label)).checked(true).build(app)?)?;
                 after_active = true;
             }
         }
-        for (account, active) in accounts {
+        for (account, active, saved) in accounts {
             if after_active && !active {
                 menu.append(&PredefinedMenuItem::separator(app)?)?;
             }
             after_active = active;
-            let label = agy_account_label(&account.name, usage.filter(|_| active));
+            let mut label = agy_account_label(&account.name, if active { usage } else { saved });
+            if !active && label != account.name {
+                label.push_str(" (last reported)");
+            }
             let id = if active { format!("agy:manage:{}", account.id) } else { format!("agy:account:{}", account.id) };
             menu.append(&CheckMenuItemBuilder::with_id(id, menu_label(&label)).checked(active).build(app)?)?;
         }
@@ -895,7 +929,11 @@ pub(crate) fn refresh_agy_usage<R: Runtime>(app: AppHandle<R>) {
 fn update_agy_usage<R: Runtime>(app: &AppHandle<R>, generation: u64) {
     let report = crate::auth::get_live_agy_usage().map_err(|_| ());
     let accounts = crate::auth::list_antigravity_accounts().unwrap_or_default()
-        .into_iter().filter(|account| account.agy_cli).collect();
+        .into_iter().filter(|account| account.agy_cli).map(|account| {
+            let saved = crate::auth::antigravity::cached_agy_quota(&account.id)
+                .ok().flatten().map(|report| report.usage);
+            (account, saved)
+        }).collect();
     let Ok(mut cache) = AGY_USAGE.lock() else { return; };
     if cache.generation == generation {
         cache.report = Some(report);
@@ -944,6 +982,24 @@ fn compare_model_versions(left: &str, right: &str) -> std::cmp::Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_tray_reads_preserve_last_observation_until_next_success() {
+        let mut good = UsageInfo::error("slot".into(), String::new());
+        good.error = None;
+        good.secondary_used_percent = Some(100.0);
+        let checked_at = chrono::Local::now() - chrono::Duration::minutes(5);
+        let mut reading = TrayReading { usage: good.clone(), checked_at };
+        reading.update(UsageInfo::error("slot".into(), "429".into()));
+        assert!(reading.usage.error.is_some());
+        assert_eq!(reading.usage.secondary_used_percent, Some(100.0));
+        assert_eq!(reading.checked_at, checked_at);
+        good.secondary_used_percent = None;
+        reading.update(good);
+        assert!(reading.usage.error.is_none());
+        assert!(reading.usage.secondary_used_percent.is_none());
+        assert!(reading.checked_at > checked_at);
+    }
 
     #[test]
     fn agy_tray_quota_distinguishes_exhausted_and_unavailable_windows() {

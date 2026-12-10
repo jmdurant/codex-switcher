@@ -1,6 +1,6 @@
-import { existsSync, readFileSync, realpathSync, mkdirSync, writeFileSync, renameSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, mkdirSync, writeFileSync, renameSync, accessSync, constants, rmSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, delimiter, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 
@@ -38,7 +38,7 @@ export function enableTerminalOutputApi(argvPath) {
 }
 
 function editorArgvPath(cli) {
-  const name = cli.split("/").at(-1);
+  const name = basename(cli);
   const directories = { code: ".vscode", "code-insiders": ".vscode-insiders", "antigravity-ide": ".antigravity-ide", antigravity: ".antigravity" };
   const directory = directories[name];
   if (!directory) throw new Error(`Unknown editor CLI ${name}`);
@@ -68,12 +68,36 @@ export function discoverEditors(appRoots = ["/Applications", join(homedir(), "Ap
   return found;
 }
 
+// Some Linux installs symlink PATH to the Electron executable. Its sibling
+// bin/ wrapper runs the editor CLI without opening another window.
+export function discoverLinuxEditors(pathValue = process.env.PATH ?? "") {
+  const found = [];
+  for (const editor of editors.filter(item => item.cli !== "antigravity")) {
+    for (const dir of pathValue.split(delimiter).filter(Boolean)) {
+      const entry = join(dir, editor.cli);
+      if (!existsSync(entry)) continue;
+      const canonical = realpathSync(entry);
+      const wrapper = join(dirname(canonical), "bin", editor.cli);
+      const cli = existsSync(wrapper) ? wrapper : entry;
+      try { accessSync(cli, constants.X_OK); } catch { continue; }
+      found.push({ name: editor.name, cli });
+      break;
+    }
+  }
+  return found;
+}
+
+const autoInstallFlag = join(root, "ide-extension", ".auto-install");
+export function installAfterPackaging() {
+  if (existsSync(autoInstallFlag)) installExtensions();
+}
+
 export function installExtensions(vsix = join(root, "ide-extension", "ai-account-switcher-resume.vsix")) {
-  if (process.platform !== "darwin") throw new Error("This installer requires macOS.");
+  if (!["darwin", "linux"].includes(process.platform)) throw new Error("Automatic editor discovery supports Linux and macOS.");
   if (!existsSync(vsix)) throw new Error(`VSIX not found: ${vsix}. Package the extension first.`);
   const manifest = JSON.parse(readFileSync(join(root, "ide-extension", "package.json"), "utf8"));
   const expected = `${manifest.publisher}.${manifest.name}@${manifest.version}`.toLowerCase();
-  const found = discoverEditors();
+  const found = process.platform === "linux" ? discoverLinuxEditors() : discoverEditors();
   if (!found.some((editor) => editor.name.startsWith("VS Code"))) console.log("VS Code not found; skipped.");
   if (!found.some((editor) => editor.name.startsWith("Antigravity"))) console.log("Antigravity IDE not found; skipped.");
   const env = { ...process.env };
@@ -103,6 +127,13 @@ export function installExtensions(vsix = join(root, "ide-extension", "ai-account
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try { installExtensions(); }
+  try {
+    if (process.argv.includes("--disable-auto")) {
+      rmSync(autoInstallFlag, { force: true });
+    } else {
+      installExtensions();
+      if (process.argv.includes("--enable-auto")) writeFileSync(autoInstallFlag, "", { mode: 0o600 });
+    }
+  }
   catch (error) { console.error(error.message); process.exitCode = 1; }
 }

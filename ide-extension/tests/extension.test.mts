@@ -188,7 +188,7 @@ function execution(command: string) {
 
 async function scenario(options: {
   provider?: "agy" | "claude";
-  quotaCopy?: "reporter" | "other";
+  quotaCopy?: "reporter" | "other"; providerAuto?: boolean;
   unresolved?: boolean; unsupported?: boolean; retryWrite?: boolean; repurposed?: boolean; interruptedBatch?: boolean; updatePromptAtReady?: boolean;
   launchMode?: string; expectedYolo?: boolean;
   capturedStatus?: string; readyText?: string; phase?: string; disableBeforeReady?: boolean; disabledAtCapture?: boolean;
@@ -199,7 +199,7 @@ async function scenario(options: {
   policy?: "off" | "ask";
   clearAtReady?: boolean; clearAfterPrompt?: boolean; expectCleanup?: boolean;
   networkFailureAtSwitch?: boolean;
-  ordinary?: boolean; restoreOnly?: boolean; manualTurn?: boolean; draft?: boolean;
+  ordinary?: boolean; restoreOnly?: boolean; manualTurn?: boolean; draft?: boolean; idleAfterSwitch?: boolean; expectedInput?: string;
 } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "switcher-extension-test-"));
   assert.ok(path.resolve(root).startsWith(path.resolve(os.tmpdir()) + path.sep));
@@ -318,7 +318,7 @@ async function scenario(options: {
     owners = [];
     goalChanges = options.beforeLaunch ?? {};
     if (options.disableBeforeReady) await fs.writeFile(path.join(root, ".codex-switcher", "settings.json"), JSON.stringify({continue_interrupted_goals:false}));
-    await fs.writeFile(requestPath, JSON.stringify({ ...request, phase: options.phase ?? "ready", continueCodexAfterSwitch: !options.restoreOnly, claudeQuotaHandoff: !!options.quotaCopy, continueClaudeSession: options.quotaCopy === "reporter" ? id : undefined, completedAtMs: Date.now() }));
+    await fs.writeFile(requestPath, JSON.stringify({ ...request, phase: options.phase ?? "ready", continueCodexAfterSwitch: !options.restoreOnly, continueProviderAfterSwitch: options.providerAuto, claudeQuotaHandoff: !!options.quotaCopy, continueClaudeSession: options.quotaCopy === "reporter" ? id : undefined, completedAtMs: Date.now() }));
     intervals.get(250)!();
     if (options.phase === "cancelled") {
       await until(() => messages.some(s => s.includes("Discarded cancelled")));
@@ -333,16 +333,16 @@ async function scenario(options: {
           assert.match(copyId, /^[0-9a-f-]{36}$/);
           assert.notEqual(copyId, id);
           assert.deepEqual(launches[0], ["claude", "--resume", id, "--fork-session", "--session-id", copyId,
-            ...(options.quotaCopy === "reporter" ? ["Continue"] : [])]);
+            ...(options.providerAuto || options.quotaCopy === "reporter" ? ["Continue"] : [])]);
           intervals.get(250)!();
           await new Promise(resolve => setTimeout(resolve, 20));
           assert.equal(launches.length, 1);
-        } else assert.deepEqual(launches[0], providerCommand.split(" "));
+        } else assert.deepEqual(launches[0], [...providerCommand.split(" "), ...(options.providerAuto ? ["--prompt-interactive", "continue"] : [])]);
         assert.deepEqual(sent, []);
         return;
       }
       assert.deepEqual(launches[0], ["codex", "resume", id, ...(options.launchMode?.split(" ") ?? [])]);
-      if (options.ordinary) {
+      if (options.ordinary || options.idleAfterSwitch) {
         // Render a dim placeholder, exact live footer and cursor after the prompt.
         resumed!.push(`\x1b[2J\x1b[1;1H› \x1b[2mAsk Codex to do anything\x1b[0m\x1b[2;1H${id}\x1b[1;3H`);
         await until(async () => (await outcomeFiles()).some(name => name.endsWith("-startup_verified.json")));
@@ -358,7 +358,7 @@ async function scenario(options: {
         }
         intervals.get(2000)!();
         await new Promise(resolve => setTimeout(resolve, 20));
-        assert.deepEqual(sent, shouldSend ? ["continue"] : []);
+        assert.deepEqual(sent, shouldSend ? [options.expectedInput ?? "continue"] : []);
         if (shouldSend) assert.ok(messages.some(message => message.includes("Observed a new or active turn")));
         assert.ok(newlines.every(Boolean));
         return;
@@ -434,6 +434,11 @@ async function scenario(options: {
   }
 }
 
+test("agy automatic handoff launches the captured conversation with an interactive follow-up", () => scenario({provider:"agy", providerAuto:true}));
+test("Claude automatic handoff continues a captured copy even if another terminal reported quota", () => scenario({provider:"claude", quotaCopy:"other", providerAuto:true}));
+test("successful switch continues at an empty prompt when goal lookup fails", () => scenario({idleAfterSwitch:true, goalUnavailable:true}));
+test("successful switch resumes a captured goal at an empty prompt", () => scenario({idleAfterSwitch:true, expectedInput:"/goal resume"}));
+test("successful switch continues the conversation when goal continuation is disabled", () => scenario({idleAfterSwitch:true, disabledAtCapture:true}));
 test("successful switch submits continue once for a goal-less Codex session", () => scenario({ordinary:true, expectContinuation:false}));
 test("switch continuation preserves a draft in the resumed terminal", () => scenario({ordinary:true, draft:true}));
 test("a manually started turn prevents duplicate switch continuation", () => scenario({ordinary:true, manualTurn:true}));

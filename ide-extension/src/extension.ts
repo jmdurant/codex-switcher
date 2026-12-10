@@ -430,6 +430,9 @@ async function observeExecution(terminal: vscode.Terminal, active: ActiveExecuti
         output.appendLine("Goal continuation skipped: state, identity, or budget could not be verified.");
         return;
       }
+      // The goal dialog and the empty composer can become ready in the same poll.
+      // They share ownership of a single post-switch submission.
+      if (attempt?.continuation) delete attempt.continuation;
       clearPendingGoal(terminal); // At most one input per captured resume.
       if (action === "running") {
         output.appendLine("The captured goal is already running; no continuation input sent.");
@@ -881,7 +884,7 @@ function checkSwitchContinuations(): void {
     const active = activeExecutions.get(terminal);
     const current = () => resumeAttempts.get(terminal) === attempt && enabled() && !stopped &&
       Date.now() - attempt.startedAt < 60000 && activeExecutions.get(terminal) === active &&
-      active?.sessionId === id && active?.execution === attempt.execution;
+      attempt.continuation === pending && active?.sessionId === id && active?.execution === attempt.execution;
     if (!enabled() || stopped || Date.now() - attempt.startedAt >= 60000) {
       delete attempt.continuation;
       output.appendLine("Switch continuation ended without a confirmed new turn.");
@@ -893,6 +896,7 @@ function checkSwitchContinuations(): void {
       const turn = await codexReader.latestTurn(id, active.cwd);
       if (!current()) return;
       if ((turn?.id ?? null) !== pending.previousTurn || turn?.status === "inProgress") {
+        clearPendingGoal(terminal);
         delete attempt.continuation;
         output.appendLine("Observed a new or active turn in the resumed Codex session.");
         return;
@@ -901,26 +905,30 @@ function checkSwitchContinuations(): void {
       const screen = await readTerminalBuffer(terminal);
       if (screen?.composer !== "empty" || (screen.footerId && screen.footerId !== id)) return;
       const [goal, latest] = await Promise.all([
-        codexReader.readGoal(id, active.cwd), codexReader.latestTurn(id, active.cwd),
+        within(codexReader.readGoal(id, active.cwd), 1500), codexReader.latestTurn(id, active.cwd),
       ]);
       const finalScreen = await readTerminalBuffer(terminal);
-      if (!current() || goal !== null || (latest?.id ?? null) !== pending.previousTurn ||
+      if (!current() || (latest?.id ?? null) !== pending.previousTurn ||
           latest?.status === "inProgress" || finalScreen?.composer !== "empty" ||
           (finalScreen.footerId && finalScreen.footerId !== id)) return;
+      const captured = pendingGoals.get(terminal);
+      const resumeGoal = captured && continueGoals() && goal && canContinueGoal(captured.goal, goal, captured.allowBlockedNetworkGoal);
+      const command = resumeGoal ? "/goal resume" : "continue";
+      clearPendingGoal(terminal);
       pending.sent = true;
-      terminal.sendText("continue", true);
-      output.appendLine("Submitted continue in the resumed Codex terminal.");
+      terminal.sendText(command, true);
+      output.appendLine(`Submitted ${command} in the resumed Codex terminal.`);
     })().catch(error => output.appendLine(`Switch continuation check failed: ${String(error)}`))
       .finally(() => { pending.checking = false; });
   }
 }
 
-async function executeResume(terminal: vscode.Terminal, session: CapturedSession, outcomeBase?: string, copy?: { id: string; run: boolean }, continueCodex = false): Promise<void> {
+async function executeResume(terminal: vscode.Terminal, session: CapturedSession, outcomeBase?: string, copy?: { id: string; run: boolean }, continueAfterSwitch = false): Promise<void> {
   await waitUntilIdle(terminal);
   let continuation: SwitchContinuation | undefined;
-  if (session.tool === "codex" && session.sessionId && (cleanupDialogs() || continueCodex)) {
+  if (session.tool === "codex" && session.sessionId && (cleanupDialogs() || continueAfterSwitch)) {
     const before = await within(codexReader.readGoal(session.sessionId, session.cwd), 4000);
-    if (continueCodex && before === null && enabled() && !stopped) {
+    if (continueAfterSwitch && enabled() && !stopped) {
       const turn = await within(codexReader.latestTurn(session.sessionId, session.cwd), 4000);
       if (turn !== undefined && turn?.status !== "inProgress") {
         continuation = { previousTurn: turn?.id ?? null, checking: false, sent: false };
@@ -937,7 +945,7 @@ async function executeResume(terminal: vscode.Terminal, session: CapturedSession
   if (launch) for (let i = 0; i < launch.args.length; i++) {
     if (launch.args[i] === "--cd" || launch.args[i] === "-C") launch.args[++i] = session.cwd;
   }
-  const invocation = resumeInvocation(session.tool, session.sessionId, session.yolo, launch, copy?.id, copy?.run);
+  const invocation = resumeInvocation(session.tool, session.sessionId, session.yolo, launch, copy?.id, copy?.run, session.tool === "agy" && continueAfterSwitch);
   const integrationDeadline = Date.now() + 5000;
   while (!terminal.shellIntegration && Date.now() < integrationDeadline) {
     await new Promise(resolve => setTimeout(resolve, 100));
@@ -955,7 +963,7 @@ async function executeResume(terminal: vscode.Terminal, session: CapturedSession
   terminal.sendText(invocation.commandLine, true);
 }
 
-async function resumeSession(session: CapturedSession, outcomeBase?: string, copy?: { id: string; run: boolean }, continueCodex = false): Promise<void> {
+async function resumeSession(session: CapturedSession, outcomeBase?: string, copy?: { id: string; run: boolean }, continueAfterSwitch = false): Promise<void> {
   if (!RESUME_TOOLS.includes(session.tool) || !path.isAbsolute(session.cwd) || (session.sessionId !== undefined && !SESSION_ID.test(session.sessionId))) throw new Error("Invalid captured session.");
   if (!session.sessionId) throw new Error("Conversation ID unknown. Choose the conversation manually.");
   // A shell PID survives command changes. Leave the original shell under the
@@ -985,7 +993,7 @@ async function resumeSession(session: CapturedSession, outcomeBase?: string, cop
       pendingGoals.set(terminal, { sessionId: session.sessionId, goal: session.goal, expiresAt: Date.now() + 60000, checking: false, timer, allowBlockedNetworkGoal: goal?.status === "blocked" });
     }
   }
-  try { await executeResume(terminal, session, outcomeBase, copy, continueCodex); }
+  try { await executeResume(terminal, session, outcomeBase, copy, continueAfterSwitch); }
   catch (error) { resumeAttempts.delete(terminal); cleanupLaunches.delete(terminal); clearDialogCleaner(terminal); clearPendingGoal(terminal); throw error; }
 }
 
@@ -1016,10 +1024,10 @@ async function resumeResponse(
     }
     try {
       const copy = session.tool === "claude" && request.claudeQuotaHandoff === true
-        ? { id: crypto.randomUUID(), run: request.continueClaudeSession === session.sessionId } : undefined;
-      const continueCodex = request.tool === "codex" && request.continueCodexAfterSwitch === true
-        && session.capturedWithoutGoal === true && !session.goal;
-      await resumeSession(session, outcomeBase, copy, continueCodex);
+        ? { id: crypto.randomUUID(), run: request.continueProviderAfterSwitch === true || request.continueClaudeSession === session.sessionId } : undefined;
+      const continueAfterSwitch = (request.tool === "codex" && request.continueCodexAfterSwitch === true)
+        || (request.tool === "agy" && request.continueProviderAfterSwitch === true);
+      await resumeSession(session, outcomeBase, copy, continueAfterSwitch);
       output.appendLine(`Sent ${session.tool} resume command in ${session.cwd}; startup is not yet verified.`);
     } catch (error) {
       await recordResumeOutcome(outcomeBase, "failed");
