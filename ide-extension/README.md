@@ -236,6 +236,10 @@ screen before extension activation is not assumed observable and may still
 need manual dismissal. This cleanup has automated integration coverage; its
 Escape behavior still needs a live check against the installed CLI.
 
+- After a successful Codex account switch, a captured conversation with no goal
+  receives one `continue` prompt through `codex resume <session-id> continue`.
+  The extension checks for a goal at capture and again before relaunch. Restoring
+  a terminal after a failed switch reopens the ordinary conversation without a prompt.
 - Capture only goals that are `active` or `usageLimited`, with remaining budget.
 - Leave previously paused, blocked, completed, and budget-limited goals stopped.
 - Read the goal again before relaunch and before continuation. A changed goal,

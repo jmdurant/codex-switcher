@@ -265,7 +265,9 @@ pub(crate) async fn coordinated_switch(
         // A failed coverage check stopped nothing. Cancel that capture instead
         // of restarting a healthy CLI on the same exhausted account.
         let resume = result.is_ok() || stopped_captured_processes;
-        match complete_ide_resume_internal(&id, resume, reopen_ide).await {
+        use super::ide_bridge::{finish_ide_resume, SwitchHandoff};
+        let handoff = if result.is_ok() { SwitchHandoff::Codex } else { SwitchHandoff::None };
+        match finish_ide_resume(&id, resume, reopen_ide, handoff).await {
             Ok(completion) => outcome.resume_requested_sessions = completion.resumed_sessions,
             Err(error) => outcome.warning = Some(format!("Resume could not be requested: {error}")),
         }

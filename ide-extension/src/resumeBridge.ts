@@ -2,6 +2,7 @@ import { RESUME_TOOLS, type ResumeLaunch, type ResumeTool } from "./session";
 import { SESSION_ID, type GoalCapture } from "./goal";
 
 export const PROTOCOL_VERSION = 2;
+export const REQUEST_MAX_AGE_MS = 5 * 60000;
 import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -68,6 +69,7 @@ export interface BridgeRequest {
   tool: ResumeTool;
   phase: "prepare" | "ready" | "cancelled";
   createdAtMs: number;
+  continueCodexAfterSwitch?: boolean;
   claudeQuotaHandoff?: boolean;
   continueClaudeSession?: string;
   completedAtMs?: number | null;
@@ -83,6 +85,7 @@ export interface CapturedSession {
   sessionId?: string;
   resumeLast?: boolean;
   goal?: GoalCapture;
+  capturedWithoutGoal?: boolean;
 }
 
 export interface BridgeResponse {
@@ -121,7 +124,7 @@ export async function processBridgeRequests(
     const requestFile = path.join(requestsDir, fileName);
     const request = await readJson<BridgeRequest>(requestFile);
     if (!request || request.version !== PROTOCOL_VERSION || !SESSION_ID.test(request.requestId) || !RESUME_TOOLS.includes(request.tool) || !["prepare", "ready", "cancelled"].includes(request.phase)) continue;
-    if (!Number.isFinite(request.createdAtMs) || request.createdAtMs > Date.now() + 5000 || Date.now() - request.createdAtMs > 5 * 60000) continue;
+    if (!Number.isFinite(request.createdAtMs) || request.createdAtMs > Date.now() + 5000 || Date.now() - request.createdAtMs > REQUEST_MAX_AGE_MS) continue;
 
     if (request.phase === "prepare") {
       await captureRequest(request);

@@ -97,11 +97,33 @@ pub(crate) fn with_accounts_store_at<T>(
         .lock()
         .map_err(|_| anyhow::anyhow!("Accounts store lock was poisoned"))?;
     let _process = super::operation::lock_file(&path.with_extension("lock"))?;
-    let mut store: AccountsStore = if path.exists() {
-        serde_json::from_slice(&fs::read(path)?)?
-    } else { AccountsStore::default() };
+    let original = match fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
+    let mut store = match original.as_deref() {
+        Some(bytes) => serde_json::from_slice(bytes)?,
+        None => AccountsStore::default(),
+    };
     let result = operation(&mut store)?;
-    super::atomic::write_private(path, &serde_json::to_vec_pretty(&store)?)?;
+    let updated = serde_json::to_vec_pretty(&store)?;
+    // Retain the existing private file on no-op refreshes. Replacing it
+    // wakes the accounts watcher and makes every window reload its data.
+    if original.as_deref() == Some(updated.as_slice()) {
+        let metadata = fs::symlink_metadata(path)?;
+        #[cfg(unix)]
+        let private = {
+            use std::os::unix::fs::PermissionsExt;
+            metadata.permissions().mode() & 0o777 == 0o600
+        };
+        #[cfg(not(unix))]
+        let private = true;
+        if metadata.is_file() && private {
+            return Ok(result);
+        }
+    }
+    super::atomic::write_private(path, &updated)?;
     Ok(result)
 }
 
@@ -542,6 +564,24 @@ mod tests {
         let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(serde_json::to_vec(&payload).unwrap());
         format!("header.{encoded}.{suffix}")
+    }
+
+    #[test]
+    fn unchanged_account_refresh_preserves_the_watched_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let edit = |version| super::with_accounts_store_at(&path, |store| {
+            store.version = version;
+            Ok(())
+        });
+        edit(1).unwrap();
+        let marker = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(marker).unwrap();
+        let original = std::fs::metadata(&path).unwrap().modified().unwrap();
+        edit(1).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), original);
+        edit(2).unwrap();
+        assert_ne!(std::fs::metadata(&path).unwrap().modified().unwrap(), original);
     }
 
     #[test]

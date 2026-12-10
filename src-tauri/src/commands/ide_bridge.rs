@@ -33,6 +33,8 @@ struct IdeBridgeRequest {
     #[serde(default)]
     claude_quota_handoff: bool,
     #[serde(default)]
+    continue_codex_after_switch: bool,
+    #[serde(default)]
     continue_claude_session: Option<Uuid>,
 }
 
@@ -287,6 +289,7 @@ pub async fn prepare_ide_resume(tool: String) -> Result<IdeResumePreparation, St
         created_at_ms: now_ms(),
         completed_at_ms: None,
         claude_quota_handoff: false,
+        continue_codex_after_switch: false,
         continue_claude_session: None,
     };
     let request_path = root.join("requests").join(format!("{request_id}.json"));
@@ -341,15 +344,20 @@ pub(crate) async fn complete_ide_resume_internal(
     resume: bool,
     reopen_antigravity: bool,
 ) -> Result<IdeResumeCompletion, String> {
-    finish_ide_resume(request_id, resume, reopen_antigravity, false, None).await
+    finish_ide_resume(request_id, resume, reopen_antigravity, SwitchHandoff::None).await
+}
+
+pub(super) enum SwitchHandoff {
+    None,
+    Codex,
+    Claude { reporter: Option<Uuid> },
 }
 
 pub(super) async fn finish_ide_resume(
     request_id: &str,
     resume: bool,
     reopen_antigravity: bool,
-    claude_quota_handoff: bool,
-    continue_session: Option<Uuid>,
+    handoff: SwitchHandoff,
 ) -> Result<IdeResumeCompletion, String> {
     let parsed_request_id =
         Uuid::parse_str(request_id).map_err(|_| "IDE resume request ID is invalid".to_string())?;
@@ -366,8 +374,12 @@ pub(super) async fn finish_ide_resume(
 
     let responses = request_responses(&root, &request_id, &HashSet::new());
     request.phase = if resume { "ready" } else { "cancelled" }.to_string();
-    request.claude_quota_handoff = claude_quota_handoff && resume && request.tool == "claude";
-    request.continue_claude_session = continue_session.filter(|_| request.claude_quota_handoff);
+    request.continue_codex_after_switch = resume && request.tool == "codex" && matches!(handoff, SwitchHandoff::Codex);
+    request.claude_quota_handoff = resume && request.tool == "claude" && matches!(handoff, SwitchHandoff::Claude { .. });
+    request.continue_claude_session = match handoff {
+        SwitchHandoff::Claude { reporter } if request.claude_quota_handoff => reporter,
+        _ => None,
+    };
     request.completed_at_ms = Some(now_ms());
     write_json(&request_path, &request).map_err(|error| error.to_string())?;
 

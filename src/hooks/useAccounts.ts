@@ -1,3 +1,4 @@
+import { runWithConcurrency } from "../lib/accountRefresh";
 import { subscribeToTauriEvents } from "../lib/tauriEvents";
 import { useState, useEffect, useCallback, useRef } from "react";
 import type {
@@ -57,8 +58,7 @@ export function useAccounts(usageRefreshIntervalMs?: number) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const accountsRef = useRef<AccountWithUsage[]>([]);
-  const maxConcurrentUsageRequests = 3;
-  const scheduledRefreshRunning = useRef(false);
+  const activeUsageRefreshes = useRef(0);
 
   useEffect(() => {
     accountsRef.current = accounts;
@@ -82,45 +82,25 @@ export function useAccounts(usageRefreshIntervalMs?: number) {
     []
   );
 
-  // Push freshly polled usage down to the tray (single poller feeds the tray menu).
+  // Successful reads update the native tray in get_usage. Forward frontend errors too.
   const reportUsageToTray = useCallback((usages: UsageInfo[]) => {
     if (!isTauriRuntime() || usages.length === 0) return;
     void invokeBackend("report_usage", { usages }).catch(() => {});
   }, []);
-
-  const runWithConcurrency = useCallback(
-    async <T,>(
-      items: T[],
-      worker: (item: T) => Promise<void>,
-      concurrency: number
-    ) => {
-      if (items.length === 0) return;
-      const limit = Math.min(Math.max(concurrency, 1), items.length);
-      let index = 0;
-      const failures: unknown[] = [];
-      const runners = Array.from({ length: limit }, async () => {
-        while (true) {
-          const current = index++;
-          if (current >= items.length) return;
-          try {
-            await worker(items[current]);
-          } catch (error) {
-            failures.push(error);
-          }
-        }
-      });
-      await Promise.all(runners);
-      if (failures.length > 0) throw failures[0];
-    },
-    []
-  );
 
   const loadAccounts = useCallback(async (preserveUsage = false) => {
     try {
       setLoading(true);
       setError(null);
       const accountList = await invokeBackend<AccountInfo[]>("list_accounts");
-      
+
+      const validIds = new Set(accountList.map(account => account.id));
+      setStatsRefreshVersions(previous => {
+        const ids = Object.keys(previous);
+        if (ids.every(id => validIds.has(id))) return previous;
+        return Object.fromEntries(ids.filter(id => validIds.has(id)).map(id => [id, previous[id]]));
+      });
+
       if (preserveUsage) {
         // Preserve existing usage data when just updating account info
         setAccounts((prev) => {
@@ -150,22 +130,25 @@ export function useAccounts(usageRefreshIntervalMs?: number) {
       accountList?: AccountInfo[] | AccountWithUsage[],
       options?: { refreshMetadata?: boolean }
     ) => {
+      activeUsageRefreshes.current++;
       try {
         let list = accountList ?? accountsRef.current;
         if (list.length === 0) {
           return;
         }
 
+        const errors: string[] = [];
         if (options?.refreshMetadata) {
           refreshStats(list.map((account) => account.id));
           await runWithConcurrency(
             list,
             async (account) => {
-              await invokeBackend<AccountInfo>("refresh_account_metadata", {
-                accountId: account.id,
-              });
-            },
-            maxConcurrentUsageRequests
+              try {
+                await invokeBackend<AccountInfo>("refresh_account_metadata", { accountId: account.id });
+              } catch (err) {
+                errors.push(err instanceof Error ? err.message : String(err));
+              }
+            }
           );
 
           list = await loadAccounts(true);
@@ -199,8 +182,7 @@ export function useAccounts(usageRefreshIntervalMs?: number) {
                 buildUsageError(account.id, message, account.plan_type ?? null)
               );
             }
-          },
-          maxConcurrentUsageRequests
+          }
         );
 
         setAccounts((prev) =>
@@ -215,25 +197,27 @@ export function useAccounts(usageRefreshIntervalMs?: number) {
           })
         );
 
-        reportUsageToTray(Array.from(usageResults.values()));
         const failedUsage = Array.from(usageResults.values()).filter((usage) => usage.error);
         if (failedUsage.length > 0) {
-          throw new Error(
-            failedUsage.map((usage) => usage.error).filter(Boolean).join("\n")
-          );
+          reportUsageToTray(failedUsage);
+          for (const usage of failedUsage) if (usage.error) errors.push(usage.error);
         }
+        if (errors.length > 0) throw new Error([...new Set(errors)].join("\n"));
       } catch (err) {
         console.error("Failed to refresh usage:", err);
         throw err;
+      } finally {
+        activeUsageRefreshes.current--;
       }
     },
-    [buildUsageError, loadAccounts, maxConcurrentUsageRequests, reportUsageToTray, runWithConcurrency, refreshStats]
+    [buildUsageError, loadAccounts, refreshStats, reportUsageToTray]
   );
 
   const refreshSingleUsage = useCallback(async (
     accountId: string,
     options?: { refreshMetadata?: boolean }
   ) => {
+    activeUsageRefreshes.current++;
     try {
       if (options?.refreshMetadata) {
         refreshStats([accountId]);
@@ -252,7 +236,6 @@ export function useAccounts(usageRefreshIntervalMs?: number) {
           a.id === accountId ? { ...a, usage, usageLoading: false } : a
         )
       );
-      reportUsageToTray([usage]);
       return usage;
     } catch (err) {
       console.error("Failed to refresh single usage:", err);
@@ -269,8 +252,10 @@ export function useAccounts(usageRefreshIntervalMs?: number) {
         )
       );
       throw err;
+    } finally {
+      activeUsageRefreshes.current--;
     }
-  }, [buildUsageError, loadAccounts, reportUsageToTray, refreshStats]);
+  }, [buildUsageError, loadAccounts, refreshStats]);
 
   const warmupAccount = useCallback(async (accountId: string) => {
     try {
@@ -462,20 +447,23 @@ export function useAccounts(usageRefreshIntervalMs?: number) {
   }, []);
 
   useEffect(() => {
-    loadAccounts().then((accountList) => refreshUsage(accountList)).catch(() => {});
+    let disposed = false;
+    loadAccounts().then(list => {
+      if (!disposed) return refreshUsage(list);
+    }).catch(() => {});
+    return () => { disposed = true; };
+  }, [loadAccounts, refreshUsage]);
+
+  useEffect(() => {
     
     // Auto-refresh usage at the user-configured interval (default 1 min).
     const intervalMs = usageRefreshIntervalMs ?? readUsageRefreshIntervalMs();
     const interval = setInterval(() => {
-      if (scheduledRefreshRunning.current) return;
-      scheduledRefreshRunning.current = true;
-      refreshUsage().catch(() => {}).finally(() => {
-        scheduledRefreshRunning.current = false;
-      });
+      if (activeUsageRefreshes.current === 0) void refreshUsage().catch(() => {});
     }, intervalMs);
     
     return () => clearInterval(interval);
-  }, [loadAccounts, refreshUsage, usageRefreshIntervalMs]);
+  }, [refreshUsage, usageRefreshIntervalMs]);
 
   useEffect(() => subscribeToTauriEvents(subscribe => {
     subscribe("accounts-changed", () => {

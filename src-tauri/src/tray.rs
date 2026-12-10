@@ -117,12 +117,22 @@ pub fn refresh<R: Runtime>(app: &AppHandle<R>) {
 
 /// Store usage reported by the main app and refresh the native menu labels.
 pub fn ingest_usage<R: Runtime>(app: &AppHandle<R>, usages: Vec<UsageInfo>) {
-    if let Ok(mut cache) = TRAY_USAGE.lock() {
-        for usage in usages {
-            cache.insert(usage.account_id.clone(), usage);
-        }
+    let Ok(mut cache) = TRAY_USAGE.lock() else { return };
+    let mut changed = false;
+    for usage in usages {
+        changed |= cache.get(&usage.account_id).is_none_or(|prev| {
+            prev.error.is_some() != usage.error.is_some()
+                || prev.primary_used_percent != usage.primary_used_percent
+                || prev.primary_window_minutes != usage.primary_window_minutes
+                || prev.secondary_used_percent != usage.secondary_used_percent
+                || prev.secondary_window_minutes != usage.secondary_window_minutes
+        });
+        cache.insert(usage.account_id.clone(), usage);
     }
-    refresh_menu(app);
+    drop(cache);
+    if changed {
+        refresh_menu(app);
+    }
 }
 
 // ============================================================================

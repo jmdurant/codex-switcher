@@ -291,7 +291,12 @@ async fn coordinated(provider: Provider, account_id: String, quota_source: Optio
     if !stopped.is_empty() && stopped.len() != preparation.captured_sessions {
         ide_bridge::retain_stopped_sessions(&request, &stopped)?;
     }
-    let completion = ide_bridge::finish_ide_resume(&request, !stopped.is_empty(), false, quota_handoff && result.is_ok(), continue_session)
+    let handoff = if quota_handoff && result.is_ok() {
+        ide_bridge::SwitchHandoff::Claude { reporter: continue_session }
+    } else {
+        ide_bridge::SwitchHandoff::None
+    };
+    let completion = ide_bridge::finish_ide_resume(&request, !stopped.is_empty(), false, handoff)
         .await
         .map_err(|err| {
             anyhow!(

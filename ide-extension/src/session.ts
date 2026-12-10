@@ -189,7 +189,7 @@ export function yoloFromCommand(commandLine: string): boolean | undefined {
   return mode;
 }
 
-export function resumeInvocation(tool: ResumeTool, sessionId?: string, yolo?: boolean, launch?: ResumeLaunch, claudeCopyId?: string, continueCopy = true): ResumeInvocation {
+export function resumeInvocation(tool: ResumeTool, sessionId?: string, yolo?: boolean, launch?: ResumeLaunch, claudeCopyId?: string, continueCopy = true, continueCodex = false): ResumeInvocation {
   if (sessionId !== undefined && !UUID.test(sessionId)) throw new Error("Invalid session ID.");
   if (claudeCopyId !== undefined && (tool !== "claude" || !sessionId || !UUID.test(claudeCopyId) || claudeCopyId.toLowerCase() === sessionId.toLowerCase())) {
     throw new Error("Invalid Claude copy destination.");
@@ -206,6 +206,7 @@ export function resumeInvocation(tool: ResumeTool, sessionId?: string, yolo?: bo
     return { executable, args, commandLine: `${executable} ${args.join(" ")}` };
   }
   const args = ["resume", sessionId ?? "--last", ...(launch ? checkedLaunchArgs(launch) : yolo === true ? ["--yolo"] : [])];
+  if (sessionId && continueCodex) args.push("continue");
   return { executable, args, commandLine: `${executable} ${args.join(" ")}` };
 }
 

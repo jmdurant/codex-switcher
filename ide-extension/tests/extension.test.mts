@@ -199,6 +199,7 @@ async function scenario(options: {
   policy?: "off" | "ask";
   clearAtReady?: boolean; clearAfterPrompt?: boolean; expectCleanup?: boolean;
   networkFailureAtSwitch?: boolean;
+  ordinary?: boolean; restoreOnly?: boolean;
 } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "switcher-extension-test-"));
   assert.ok(path.resolve(root).startsWith(path.resolve(os.tmpdir()) + path.sep));
@@ -255,7 +256,7 @@ async function scenario(options: {
     setInterval: (fn: () => void, ms: number) => { intervals.set(ms, fn); return ms; },
     clearInterval: (ms: number) => intervals.delete(ms),
     testSessionCwd: root,
-    readTestGoal: (threadId: string) => { if (options.goalUnavailable) throw new Error("goal API unavailable"); return goalCleared ? null : ({ threadId, objective: "Finish existing task", status, tokenBudget: 10000, tokensUsed: 100, createdAt: 1, ...goalChanges }); },
+    readTestGoal: (threadId: string) => { if (options.goalUnavailable) throw new Error("goal API unavailable"); return goalCleared || options.ordinary ? null : ({ threadId, objective: "Finish existing task", status, tokenBudget: 10000, tokensUsed: 100, createdAt: 1, ...goalChanges }); },
     readTestTurn: () => options.networkFailureAtSwitch ? { id: requestId, status: "failed", error: { message: "Fatal error: application network permission was revoked" }, completedAt: Math.floor(Date.now() / 1000) } : null,
     getTestOwners: () => owners,
   });
@@ -316,7 +317,7 @@ async function scenario(options: {
     owners = [];
     goalChanges = options.beforeLaunch ?? {};
     if (options.disableBeforeReady) await fs.writeFile(path.join(root, ".codex-switcher", "settings.json"), JSON.stringify({continue_interrupted_goals:false}));
-    await fs.writeFile(requestPath, JSON.stringify({ ...request, phase: options.phase ?? "ready", claudeQuotaHandoff: !!options.quotaCopy, continueClaudeSession: options.quotaCopy === "reporter" ? id : undefined, completedAtMs: Date.now() }));
+    await fs.writeFile(requestPath, JSON.stringify({ ...request, phase: options.phase ?? "ready", continueCodexAfterSwitch: !options.restoreOnly, claudeQuotaHandoff: !!options.quotaCopy, continueClaudeSession: options.quotaCopy === "reporter" ? id : undefined, completedAtMs: Date.now() }));
     intervals.get(250)!();
     if (options.phase === "cancelled") {
       await until(() => messages.some(s => s.includes("Discarded cancelled")));
@@ -339,7 +340,7 @@ async function scenario(options: {
         assert.deepEqual(sent, []);
         return;
       }
-      assert.deepEqual(launches[0], ["codex", "resume", id, ...(options.launchMode?.split(" ") ?? [])]);
+      assert.deepEqual(launches[0], ["codex", "resume", id, ...(options.launchMode?.split(" ") ?? []), ...(options.ordinary && !options.restoreOnly ? ["continue"] : [])]);
       if (options.exitStartup) {
         events.end({terminal,execution:resumed,exitCode:1});
         assert.ok(messages.some(s => s.includes("exited with code 1")));
@@ -411,6 +412,9 @@ async function scenario(options: {
   }
 }
 
+test("successful switch submits continue once for a goal-less Codex session", () => scenario({ordinary:true, expectContinuation:false}));
+test("goal preference does not gate an ordinary switched conversation", () => scenario({ordinary:true, disabledAtCapture:true, expectContinuation:false}));
+test("restoring an ordinary conversation without a successful switch sends no prompt", () => scenario({ordinary:true, restoreOnly:true, expectContinuation:false}));
 test("full bridge resumes the exact session and continues its interrupted goal once", () => scenario());
 test("bridge preserves explicit YOLO mode", () => scenario({launchMode:"--yolo"}));
 test("bridge preserves the long YOLO alias", () => scenario({launchMode:"--dangerously-bypass-approvals-and-sandbox"}));

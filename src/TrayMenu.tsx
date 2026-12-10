@@ -1,6 +1,7 @@
+import { runWithConcurrency } from "./lib/accountRefresh";
 import { claudeWindowRemaining } from "./lib/claudeQuota";
 import { subscribeToTauriEvents } from "./lib/tauriEvents";
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import type {
   AccountInfo,
   AccountUsageStats,
@@ -176,7 +177,9 @@ function TrayMenu() {
   const [switchingId, setSwitchingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [usageById, setUsageById] = useState<Record<string, UsageInfo>>({});
-  const [statsById, setStatsById] = useState<Record<string, AccountUsageStats>>({});
+  const [activeStats, setActiveStats] = useState<AccountUsageStats | null>(null);
+  const refreshRunning = useRef(false);
+  const refreshQueued = useRef(false);
   const [agyUsage, setAgyUsage] = useState<AgyUsageInfo | null>(null);
   const [agyAccounts, setAgyAccounts] = useState<AntigravityAccountInfo[]>([]);
   const [antigravityUsage, setAntigravityUsage] = useState<AntigravityUsageInfo | null>(null);
@@ -186,75 +189,47 @@ function TrayMenu() {
 
   // Fetch each account's rate-limit usage in parallel; rows fill in as they land.
   const loadUsage = useCallback(async (list: AccountInfo[]) => {
-    await Promise.all(
-      list.map(async (account) => {
-        try {
-          const usage = await invokeBackend<UsageInfo>("get_usage", {
-            accountId: account.id,
-          });
-          setUsageById((prev) => ({ ...prev, [account.id]: usage }));
-        } catch (err) {
-          setUsageById((prev) => ({
-            ...prev,
-            [account.id]: {
-              account_id: account.id,
-              plan_type: account.plan_type,
-              primary_used_percent: null,
-              primary_window_minutes: null,
-              primary_resets_at: null,
-              secondary_used_percent: null,
-              secondary_window_minutes: null,
-              secondary_resets_at: null,
-              has_credits: null,
-              unlimited_credits: null,
-              credits_balance: null,
-              error: formatError(err),
-            },
-          }));
-        }
-      })
-    );
+    await runWithConcurrency(list, async account => {
+      try {
+        const usage = await invokeBackend<UsageInfo>("get_usage", {
+          accountId: account.id,
+        });
+        setUsageById((prev) => ({ ...prev, [account.id]: usage }));
+      } catch (err) {
+        setUsageById((prev) => ({
+          ...prev,
+          [account.id]: {
+            account_id: account.id,
+            plan_type: account.plan_type,
+            primary_used_percent: null,
+            primary_window_minutes: null,
+            primary_resets_at: null,
+            secondary_used_percent: null,
+            secondary_window_minutes: null,
+            secondary_resets_at: null,
+            has_credits: null,
+            unlimited_credits: null,
+            credits_balance: null,
+            error: formatError(err),
+          },
+        }));
+      }
+    });
   }, []);
 
   const loadActiveStats = useCallback(async (list: AccountInfo[]) => {
     const active = list.find((account) => account.is_active);
-    if (!active) return;
-
+    if (!active) {
+      setActiveStats(null);
+      return;
+    }
     try {
       const stats = await invokeBackend<AccountUsageStats>("get_account_usage_stats", {
         accountId: active.id,
       });
-      setStatsById((prev) => ({ ...prev, [active.id]: stats }));
-    } catch (err) {
-      setStatsById((prev) => ({
-        ...prev,
-        [active.id]: {
-          account_id: active.id,
-          available: false,
-          source: "Codex usage stats via ChatGPT backend",
-          generated_at: null,
-          stats_as_of: null,
-          summary: {
-            lifetime_tokens: null,
-            peak_daily_tokens: null,
-            longest_task_seconds: null,
-            current_streak_days: null,
-            longest_streak_days: null,
-          },
-          activity: {
-            fast_mode_percent: null,
-            reasoning_effort: null,
-            reasoning_effort_percent: null,
-            skills_explored: null,
-            total_skills_used: null,
-            total_threads: null,
-          },
-          daily: [],
-          top_invocations: [],
-          reset_credits: null,
-          error: formatError(err),
-        },
-      }));
+      setActiveStats(stats);
+    } catch {
+      setActiveStats(null);
     }
   }, []);
 
@@ -288,34 +263,29 @@ function TrayMenu() {
   }, []);
 
   const load = useCallback(async () => {
-    try {
-      const list = await invokeBackend<AccountInfo[]>("list_accounts");
-      setAccounts(list);
-      setUsageById((prev) => retainUsageForAccounts(prev, list));
-      setError(null);
-      void loadUsage(list); // Don't block the list render on the usage calls.
-      void loadActiveStats(list);
-      void loadAntigravityUsage();
-      void loadClaudeUsage();
-    } catch (err) {
-      setError(formatError(err));
-    } finally {
-      setLoading(false);
+    if (refreshRunning.current) {
+      refreshQueued.current = true;
+      return;
     }
-  }, [loadActiveStats, loadAntigravityUsage, loadClaudeUsage, loadUsage]);
-
-  // Manual refresh: re-pull accounts and actively fetch fresh usage once.
-  const handleRefresh = useCallback(async () => {
+    refreshRunning.current = true;
     setRefreshing(true);
     try {
-      const list = await invokeBackend<AccountInfo[]>("list_accounts");
-      setAccounts(list);
-      setUsageById((prev) => retainUsageForAccounts(prev, list));
-      setError(null);
-      await Promise.all([loadUsage(list), loadActiveStats(list), loadAntigravityUsage(), loadClaudeUsage()]);
-    } catch (err) {
-      setError(formatError(err));
+      do {
+        refreshQueued.current = false;
+        try {
+          const list = await invokeBackend<AccountInfo[]>("list_accounts");
+          setAccounts(list);
+          setUsageById(previous => retainUsageForAccounts(previous, list));
+          setError(null);
+          setLoading(false);
+          await Promise.all([loadUsage(list), loadActiveStats(list), loadAntigravityUsage(), loadClaudeUsage()]);
+        } catch (err) {
+          setError(formatError(err));
+        }
+      } while (refreshQueued.current && !document.hidden);
     } finally {
+      refreshRunning.current = false;
+      setLoading(false);
       setRefreshing(false);
     }
   }, [loadActiveStats, loadAntigravityUsage, loadClaudeUsage, loadUsage]);
@@ -342,7 +312,7 @@ function TrayMenu() {
       setAutoWarmupAllEnabled(readAutoWarmupAllEnabled());
       void load();
     });
-    subscribe(ACCOUNTS_CHANGED_EVENT, () => void load());
+    subscribe(ACCOUNTS_CHANGED_EVENT, () => { if (!document.hidden) void load(); });
     subscribe<ThemeMode>(THEME_CHANGED_EVENT, ({ payload }) => {
       if (payload === "light" || payload === "dark") {
         applyTheme(payload);
@@ -414,7 +384,7 @@ function TrayMenu() {
           Auto: {autoWarmupAllEnabled ? "on" : "off"}
         </button>
         <button
-          onClick={() => void handleRefresh()}
+          onClick={() => void load()}
           disabled={refreshing}
           title="Refresh usage"
           className="flex h-6 w-6 items-center justify-center rounded-md text-gray-500 transition-colors hover:bg-gray-100 hover:text-gray-900 disabled:opacity-50 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-gray-100"
@@ -442,7 +412,7 @@ function TrayMenu() {
             .map((account, idx, sorted) => {
             const plan = formatPlan(account.plan_type);
             const usage = usageById[account.id];
-            const stats = statsById[account.id];
+            const stats = activeStats?.account_id === account.id ? activeStats : null;
             const windows =
               usage && !usage.error
                 ? ([

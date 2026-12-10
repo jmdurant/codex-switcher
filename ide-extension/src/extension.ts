@@ -1,6 +1,6 @@
 import { effectiveMode, matchTurn, matches } from "./recovery";
 import { registerRecoveryControls, ask, clearRecovery, explain, mode, rules } from "./recoveryControls";
-import { PROTOCOL_VERSION, processBridgeRequests, type IdeKind, type BridgeRequest, type CapturedSession, type BridgeResponse, type ClientHeartbeat, readJson, writeJson, reserveResponse, claimSession } from "./resumeBridge";
+import { PROTOCOL_VERSION, REQUEST_MAX_AGE_MS, processBridgeRequests, type IdeKind, type BridgeRequest, type CapturedSession, type BridgeResponse, type ClientHeartbeat, readJson, writeJson, reserveResponse, claimSession } from "./resumeBridge";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -56,7 +56,7 @@ let polling = false;
 let heartbeatWrites: Promise<void> = Promise.resolve();
 let discoveryTimer: NodeJS.Timeout | undefined;
 let discovering: Promise<void> | undefined;
-const unlinkedCodexNotices = new Set<number>();
+const unlinkedCodexNotices = new WeakMap<vscode.Terminal, number>();
 const automaticBindings = new Map<vscode.Terminal, Promise<void>>();
 const automaticBindingAfter = new Map<vscode.Terminal, number>();
 let stopped = false;
@@ -65,7 +65,7 @@ let retryTimer: NodeJS.Timeout | undefined;
 let retryPolling = false;
 let retryBlockedUntil = 0;
 let retryGeneration = 0;
-const retryNotified = new Set<string>();
+const retryNotified = new Map<string, string>();
 const retrySent = new Map<string, { turn: string; at: number; warned: boolean }>();
 const retryPending = new Map<vscode.Terminal, { turn: string; due: number; goal: string; generation: number }>();
 const networkResumePending = new Map<vscode.Terminal, { turn: string; due: number; goal: string; revision: number; action: "confirm" | "resume" }>();
@@ -150,9 +150,9 @@ async function pollNetworkGoalResumes(): Promise<void> {
 }
 async function offerRetry(terminal: vscode.Terminal, active: ActiveExecution, turn: string, reason: string): Promise<void> {
   explain(terminal, reason);
-  const key = `${active.sessionId}:${turn}`;
-  if (retryNotified.has(key)) return;
-  retryNotified.add(key);
+  const session = active.sessionId;
+  if (!session || retryNotified.get(session) === turn) return;
+  retryNotified.set(session, turn);
   output.appendLine(`Capacity retry: ${reason}`);
   void vscode.window.showInformationMessage(`Codex model is at capacity. ${reason}`, "Copy continue", "Dismiss").then(async choice => {
     if (choice === "Copy continue" && activeExecutions.get(terminal) === active && !stopped) {
@@ -167,6 +167,10 @@ async function pollCapacityRetries(): Promise<void> {
   const generation = retryGeneration;
   const ledger = new RetryLedger(path.join(bridgeRoot, "capacity-retries"));
   try {
+    const sessions = new Set(Array.from(activeExecutions.values(), active => active.sessionId));
+    for (const id of retryNotified.keys()) if (!sessions.has(id)) retryNotified.delete(id);
+    // The durable retry ledger still guards delivery after a terminal is closed.
+    for (const id of retrySent.keys()) if (!sessions.has(id)) retrySent.delete(id);
     for (const [terminal, active] of activeExecutions) {
       const session = active.sessionId;
       if (active.tool !== "codex" || !session) continue;
@@ -236,8 +240,8 @@ const terminalExecutions = new Map<vscode.Terminal, vscode.TerminalShellExecutio
 const resumeAttempts = new Map<vscode.Terminal, { copyId?: string; sessionId?: string; startedAt: number; execution?: vscode.TerminalShellExecution; verified?: boolean; outcomeBase?: string }>();
 
 function warnAboutUnlinkedCodex(terminal: vscode.Terminal, processId: number): void {
-  if (unlinkedCodexNotices.has(processId)) return;
-  unlinkedCodexNotices.add(processId);
+  if (unlinkedCodexNotices.get(terminal) === processId) return;
+  unlinkedCodexNotices.set(terminal, processId);
   setTimeout(() => {
     if (stopped || !enabled() || !vscode.window.terminals.includes(terminal) || activeExecutions.get(terminal)?.sessionId) return;
     output.appendLine(`Codex PID ${processId} is awaiting automatic identification. Waiting for verified session evidence.`);
@@ -302,8 +306,8 @@ async function recordResumeOutcome(outcomeBase: string | undefined, state: strin
     version: PROTOCOL_VERSION, sessionKey: outcomeBase, state, updatedAtMs: Date.now(),
   }).catch(error => output.appendLine(`Could not record resume outcome: ${String(error)}`));
 }
-const acknowledgedRequests = new Set<string>();
-const resumedResponses = new Set<string>();
+const acknowledgedRequests = new Map<string, number>();
+const resumedResponses = new Map<string, number>();
 const codexReader = new CodexReader();
 const goalPreference = new GoalContinuationPreference(path.join(os.homedir(), ".codex-switcher", "settings.json"));
 interface PendingGoal { sessionId: string; goal: GoalCapture; expiresAt: number; checking: boolean; timer: NodeJS.Timeout; allowBlockedNetworkGoal?: boolean }
@@ -800,14 +804,14 @@ async function captureRequest(request: BridgeRequest): Promise<void> {
       continue;
     }
     sessions.push(session);
-    if (active.tool === "codex" && active.sessionId && continueGoals()) {
+    if (active.tool === "codex" && active.sessionId) {
       reads.push((async () => {
         const goal = await within(codexReader.readGoal(active.sessionId!, active.cwd), 700);
-        if (activeExecutions.get(terminal) === active && active.sessionId === session.sessionId && continueGoals() && goal) session.goal = captureGoal(goal);
+        if (activeExecutions.get(terminal) !== active || active.sessionId !== session.sessionId) return;
+        if (goal === null) session.capturedWithoutGoal = true;
+        else if (goal && continueGoals()) session.goal = captureGoal(goal);
         output.appendLine(`Goal capture for ${session.sessionId}: ${session.goal ? `eligible ${session.goal.status}` : goal === undefined ? "unavailable" : goal === null ? "no goal" : `ineligible ${goal.status}`}.`);
       })());
-    } else if (active.tool === "codex" && active.sessionId) {
-      output.appendLine(`Goal capture disabled by desktop setting for ${active.sessionId}.`);
     }
   }
   await Promise.all(reads);
@@ -830,7 +834,7 @@ async function captureRequest(request: BridgeRequest): Promise<void> {
     path.join(bridgeRoot, "responses", responseName),
     response,
   );
-  acknowledgedRequests.add(request.requestId);
+  acknowledgedRequests.set(request.requestId, request.createdAtMs);
   output.appendLine(
     `Captured ${sessions.length} ${request.tool} terminal session(s) for ${request.requestId}.`,
   );
@@ -863,11 +867,13 @@ async function waitUntilIdle(terminal: vscode.Terminal): Promise<void> {
   if (terminalExecutions.has(terminal)) throw new Error("Original terminal is still executing; refusing to send a shell command.");
 }
 
-async function executeResume(terminal: vscode.Terminal, session: CapturedSession, outcomeBase?: string, copy?: { id: string; run: boolean }): Promise<void> {
+async function executeResume(terminal: vscode.Terminal, session: CapturedSession, outcomeBase?: string, copy?: { id: string; run: boolean }, continueCodex = false): Promise<void> {
   await waitUntilIdle(terminal);
-  if (session.tool === "codex" && session.sessionId && cleanupDialogs()) {
+  let submitContinue = false;
+  if (session.tool === "codex" && session.sessionId && (cleanupDialogs() || continueCodex)) {
     const before = await within(codexReader.readGoal(session.sessionId, session.cwd), 4000);
-    cleanupLaunches.set(terminal, { sessionId: session.sessionId, fingerprint: before ? fingerprint(before) : undefined });
+    submitContinue = continueCodex && before === null && enabled() && !stopped;
+    if (cleanupDialogs()) cleanupLaunches.set(terminal, { sessionId: session.sessionId, fingerprint: before ? fingerprint(before) : undefined });
   }
   terminal.show(false);
   // Reconnect through Codex's normal runtime: its daemon may still own the
@@ -878,7 +884,7 @@ async function executeResume(terminal: vscode.Terminal, session: CapturedSession
   if (launch) for (let i = 0; i < launch.args.length; i++) {
     if (launch.args[i] === "--cd" || launch.args[i] === "-C") launch.args[++i] = session.cwd;
   }
-  const invocation = resumeInvocation(session.tool, session.sessionId, session.yolo, launch, copy?.id, copy?.run);
+  const invocation = resumeInvocation(session.tool, session.sessionId, session.yolo, launch, copy?.id, copy?.run, submitContinue);
   const integrationDeadline = Date.now() + 5000;
   while (!terminal.shellIntegration && Date.now() < integrationDeadline) {
     await new Promise(resolve => setTimeout(resolve, 100));
@@ -896,7 +902,7 @@ async function executeResume(terminal: vscode.Terminal, session: CapturedSession
   terminal.sendText(invocation.commandLine, true);
 }
 
-async function resumeSession(session: CapturedSession, outcomeBase?: string, copy?: { id: string; run: boolean }): Promise<void> {
+async function resumeSession(session: CapturedSession, outcomeBase?: string, copy?: { id: string; run: boolean }, continueCodex = false): Promise<void> {
   if (!RESUME_TOOLS.includes(session.tool) || !path.isAbsolute(session.cwd) || (session.sessionId !== undefined && !SESSION_ID.test(session.sessionId))) throw new Error("Invalid captured session.");
   if (!session.sessionId) throw new Error("Conversation ID unknown. Choose the conversation manually.");
   // A shell PID survives command changes. Leave the original shell under the
@@ -926,7 +932,7 @@ async function resumeSession(session: CapturedSession, outcomeBase?: string, cop
       pendingGoals.set(terminal, { sessionId: session.sessionId, goal: session.goal, expiresAt: Date.now() + 60000, checking: false, timer, allowBlockedNetworkGoal: goal?.status === "blocked" });
     }
   }
-  try { await executeResume(terminal, session, outcomeBase, copy); }
+  try { await executeResume(terminal, session, outcomeBase, copy, continueCodex); }
   catch (error) { resumeAttempts.delete(terminal); cleanupLaunches.delete(terminal); clearDialogCleaner(terminal); clearPendingGoal(terminal); throw error; }
 }
 
@@ -943,7 +949,7 @@ async function resumeResponse(
   retryBlockedUntil = Date.now() + 2 * 60000;
 
   if (request.phase === "cancelled") {
-    resumedResponses.add(responseKey);
+    resumedResponses.set(responseKey, request.createdAtMs);
     output.appendLine(`Discarded cancelled resume request ${request.requestId}.`);
     return;
   }
@@ -958,7 +964,9 @@ async function resumeResponse(
     try {
       const copy = session.tool === "claude" && request.claudeQuotaHandoff === true
         ? { id: crypto.randomUUID(), run: request.continueClaudeSession === session.sessionId } : undefined;
-      await resumeSession(session, outcomeBase, copy);
+      const continueCodex = request.tool === "codex" && request.continueCodexAfterSwitch === true
+        && session.capturedWithoutGoal === true && !session.goal;
+      await resumeSession(session, outcomeBase, copy, continueCodex);
       output.appendLine(`Sent ${session.tool} resume command in ${session.cwd}; startup is not yet verified.`);
     } catch (error) {
       await recordResumeOutcome(outcomeBase, "failed");
@@ -968,13 +976,17 @@ async function resumeResponse(
       );
     }
   }
-  resumedResponses.add(responseKey);
+  resumedResponses.set(responseKey, request.createdAtMs);
 }
 
 async function pollBridge(): Promise<void> {
   if (polling || !enabled()) return;
   polling = true;
   try {
+    const cutoff = Date.now() - REQUEST_MAX_AGE_MS;
+    for (const seen of [acknowledgedRequests, resumedResponses]) {
+      for (const [id, created] of seen) if (created < cutoff) seen.delete(id);
+    }
     await processBridgeRequests(bridgeRoot, captureRequest, resumeResponse);
   } finally {
     polling = false;
