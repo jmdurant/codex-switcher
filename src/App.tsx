@@ -1,3 +1,4 @@
+import { accountSortLabels, type AccountSort } from "./lib/providerAccountSort";
 import { AutoWarmupAllContext } from "./components/ProviderWarmup";
 import { subscribeToTauriEvents } from "./lib/tauriEvents";
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
@@ -286,20 +287,10 @@ function App() {
   const [accountSearchQuery, setAccountSearchQuery] = useState("");
   const [isAccountSearchOpen, setIsAccountSearchOpen] = useState(false);
   const isAccountSearchEnabled = accounts.length >= ACCOUNT_SEARCH_THRESHOLD;
-  const [otherAccountsSort, setOtherAccountsSort] = useState<
-    | "availability"
-    | "deadline_asc"
-    | "deadline_desc"
-    | "remaining_desc"
-    | "remaining_asc"
-    | "subscription_asc"
-    | "subscription_desc"
-  >("availability");
+  const [otherAccountsSort, setOtherAccountsSort] = useState<AccountSort>("availability");
   const [isActionsMenuOpen, setIsActionsMenuOpen] = useState(false);
   const [isNavMenuOpen, setIsNavMenuOpen] = useState(false);
   const actionsMenuRef = useRef<HTMLDivElement | null>(null);
-  const sortMenuRef = useRef<HTMLDivElement | null>(null);
-  const [isSortMenuOpen, setIsSortMenuOpen] = useState(false);
   const navMenuRef = useRef<HTMLDivElement | null>(null);
   const [themeMode, setThemeMode] = useState<ThemeMode>(readStoredTheme);
   const [isWindowMaximized, setIsWindowMaximized] = useState(false);
@@ -583,18 +574,6 @@ function App() {
     document.addEventListener("mousedown", handleClickOutside);
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, [isTimedWarmupOpen]);
-
-  useEffect(() => {
-    if (!isSortMenuOpen) return;
-    const handleClickOutside = (event: MouseEvent) => {
-      if (!sortMenuRef.current) return;
-      if (!sortMenuRef.current.contains(event.target as Node)) {
-        setIsSortMenuOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, [isSortMenuOpen]);
 
   useEffect(() => {
     applyTheme(themeMode);
@@ -1583,7 +1562,7 @@ function App() {
           )}
         </div>
 
-        <div className="max-w-5xl xl:max-w-[120rem] mx-auto px-6 py-4">
+        <div className="max-w-5xl xl:max-w-[120rem] mx-auto px-6 py-2">
           <div className="grid grid-cols-1 gap-3 md:grid-cols-[minmax(0,1fr)_max-content] md:items-center md:gap-4">
             <div className="flex items-center gap-3 min-w-0 flex-1">
               <div className="min-w-0">
@@ -2094,7 +2073,7 @@ function App() {
       </header>
 
       {/* Main Content */}
-      <main className="max-w-5xl xl:max-w-[120rem] mx-auto px-6 pt-4 pb-8">
+      <main className="max-w-5xl xl:max-w-[120rem] mx-auto px-6 pt-2 pb-4">
         {switchStatus && <p role="status" className="mb-4 rounded-lg border border-gray-300 px-4 py-3 text-sm dark:border-gray-700">{switchStatus}</p>}
         <QuotaSettings
           accounts={accounts}
@@ -2114,9 +2093,9 @@ function App() {
             try { localStorage.setItem("ai-account-switcher.auto-quota-selection-v2", String(enabled)); } catch {}
           }}
         />
-        <div className="grid grid-cols-1 items-start xl:grid-cols-3 xl:gap-6">
+        <div className="grid grid-cols-1 items-start gap-y-3 xl:grid-cols-3 xl:gap-x-6">
           <section aria-labelledby="codex-heading" className="min-w-0 xl:col-span-2">
-            <h2 id="codex-heading" className="mb-4 text-lg font-semibold text-gray-900 dark:text-gray-100">Codex</h2>
+            <h2 id="codex-heading" className="mb-1 text-lg font-semibold text-gray-900 dark:text-gray-100">Codex</h2>
             <CurrentCodexLogin
               accountsRevision={accounts.map((account) => `${account.id}:${account.is_active}`).join(",")}
               maskedAccountIds={maskedAccounts}
@@ -2126,7 +2105,7 @@ function App() {
                 await refreshSingleUsage(account.id).catch(() => {});
               }}
             />
-            {!activeAccount && accounts.length > 0 && <button aria-haspopup="dialog" className="mb-4 rounded-lg border px-3 py-2 text-sm dark:text-gray-200" onClick={() => setCompareOpen(true)}>Compare options</button>}
+            {!activeAccount && accounts.length > 0 && <button aria-haspopup="dialog" className="mb-2 rounded-lg border px-3 py-2 text-sm dark:text-gray-200" onClick={() => setCompareOpen(true)}>Compare options</button>}
             {compareOpen && <QuotaOptions
               onClose={() => setCompareOpen(false)}
               accounts={accounts}
@@ -2169,7 +2148,7 @@ function App() {
                 </button>
               </div>
             ) : (
-              <div className="space-y-4">
+              <div className="space-y-2">
                 {hasNoMatchingAccounts && (
                   <div className="rounded-2xl border border-dashed border-gray-300 px-6 py-12 text-center dark:border-gray-700">
                     <h2 className="text-base font-semibold text-gray-900 dark:text-gray-100">
@@ -2270,74 +2249,8 @@ function App() {
 
                 {/* Other Accounts */}
                 {visibleOtherAccounts.length > 0 && (
-                  <section>
-                    <div className="flex items-center justify-between gap-3 mb-4">
-                      <h2 className="text-sm font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
-                        Other Accounts ({
-                          normalizedAccountSearchQuery
-                            ? `${visibleOtherAccounts.length} of ${otherAccounts.length}`
-                            : otherAccounts.length
-                        })
-                      </h2>
-                      <div className="flex items-center gap-2">
-                        <span className="text-xs text-gray-500 dark:text-gray-400">Sort</span>
-                        <div className="relative" ref={sortMenuRef}>
-                          <button
-                            onClick={() => setIsSortMenuOpen((prev) => !prev)}
-                            className="flex items-center gap-2 pl-3 pr-2.5 py-2 rounded-xl border border-gray-300 dark:border-gray-700 bg-gradient-to-b from-white to-gray-50 dark:from-gray-900 dark:to-gray-800 text-xs sm:text-sm font-medium text-gray-700 dark:text-gray-200 shadow-sm hover:border-gray-400 dark:hover:border-gray-600 transition-all focus:outline-none focus:ring-2 focus:ring-gray-300 dark:focus:ring-gray-600"
-                          >
-                            <span>
-                              {otherAccountsSort === "availability" && "Availability & plan priority"}
-                              {otherAccountsSort === "deadline_asc" && "Reset: earliest to latest"}
-                              {otherAccountsSort === "deadline_desc" && "Reset: latest to earliest"}
-                              {otherAccountsSort === "remaining_desc" && "% remaining: high → low"}
-                              {otherAccountsSort === "remaining_asc" && "% remaining: low → high"}
-                              {otherAccountsSort === "subscription_asc" && "Expiry: earliest to latest"}
-                              {otherAccountsSort === "subscription_desc" && "Expiry: latest to earliest"}
-                            </span>
-                            <svg className={`h-4 w-4 shrink-0 transition-transform ${isSortMenuOpen ? "rotate-180" : ""}`} viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="2">
-                              <path d="M6 8l4 4 4-4" strokeLinecap="round" strokeLinejoin="round" />
-                            </svg>
-                          </button>
-                          {isSortMenuOpen && (
-                            <div className="absolute right-0 z-30 mt-1 w-56 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 shadow-lg py-1 text-sm">
-                              {(
-                                [
-                                  { value: "availability",       label: "Availability & plan priority" },
-                                  { value: "deadline_asc",       label: "Reset: earliest to latest" },
-                                  { value: "deadline_desc",      label: "Reset: latest to earliest" },
-                                  { value: "remaining_desc",     label: "% remaining: high → low" },
-                                  { value: "remaining_asc",      label: "% remaining: low → high" },
-                                  { value: "subscription_asc",   label: "Expiry: earliest to latest" },
-                                  { value: "subscription_desc",  label: "Expiry: latest to earliest" },
-                                ] as const
-                              ).map((opt) => (
-                                <button
-                                  key={opt.value}
-                                  onClick={() => {
-                                    setOtherAccountsSort(opt.value);
-                                    setIsSortMenuOpen(false);
-                                  }}
-                                  className={`flex w-full items-center justify-between px-3 py-2 text-left text-xs font-medium transition-colors hover:bg-gray-100 dark:hover:bg-gray-800 ${
-                                    otherAccountsSort === opt.value
-                                      ? "text-gray-900 dark:text-gray-100"
-                                      : "text-gray-600 dark:text-gray-400"
-                                  }`}
-                                >
-                                  {opt.label}
-                                  {otherAccountsSort === opt.value && (
-                                    <svg className="h-3.5 w-3.5 shrink-0 text-gray-900 dark:text-gray-100" viewBox="0 0 20 20" fill="currentColor">
-                                      <path fillRule="evenodd" d="M16.7 5.3a1 1 0 010 1.4l-7.5 7.5a1 1 0 01-1.4 0L3.3 9.7a1 1 0 011.4-1.4l3.3 3.3 6.8-6.8a1 1 0 011.4 0z" clipRule="evenodd" />
-                                    </svg>
-                                  )}
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <section aria-label="Other Codex accounts">
+                    <div className="grid grid-cols-1 gap-y-2 md:grid-cols-2 md:gap-x-4">
                       {visibleOtherAccounts.map((account) => (
                         <AccountCard
                           key={account.id}
@@ -2378,10 +2291,18 @@ function App() {
               </div>
             )}
           </section>
-          <div className="min-w-0 xl:space-y-8">
+          <div className="grid min-w-0 gap-y-3">
             <AutoWarmupAllContext.Provider value={autoWarmupAllEnabled}>
-              <ClaudeAccounts autoEnabled={claudeAutoEnabled} onAutoStatus={setClaudeAutoStatus} />
-              <AntigravityAccounts autoEnabled={agyAutoEnabled} onAutoStatus={setAgyAutoStatus} />
+              <ClaudeAccounts sort={otherAccountsSort} sortControl={
+                <label className="flex min-w-0 items-center gap-1.5 text-xs text-gray-600 dark:text-gray-300">
+                  Sort
+                  <select value={otherAccountsSort} onChange={event => setOtherAccountsSort(event.target.value as AccountSort)}
+                    aria-label="Sort saved accounts" className="min-w-0 rounded-lg border border-gray-300 bg-white p-1.5 dark:border-gray-700 dark:bg-gray-900">
+                    {Object.entries(accountSortLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                  </select>
+                </label>
+              } autoEnabled={claudeAutoEnabled} onAutoStatus={setClaudeAutoStatus} />
+              <AntigravityAccounts sort={otherAccountsSort} autoEnabled={agyAutoEnabled} onAutoStatus={setAgyAutoStatus} />
             </AutoWarmupAllContext.Provider>
           </div>
         </div>

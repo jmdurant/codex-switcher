@@ -63,6 +63,20 @@ function ProviderRow({ name, quota, active, onSelect }: {
   </button>;
 }
 
+type TrayAccount = React.ComponentProps<typeof ProviderRow> & { id: string };
+
+function ProviderTraySection({ title, rows }: { title: string; rows: TrayAccount[] }) {
+  if (!rows.length) return null;
+  const ordered = [...rows].sort((a, b) => Number(b.active) - Number(a.active));
+  return <section className="mt-2 border-t px-2 pt-2 text-xs dark:border-gray-800">
+    <strong>{title}</strong>
+    {ordered.map((row, index) => <React.Fragment key={row.id}>
+      {!row.active && ordered[index - 1]?.active && <hr className="mx-2 my-1 border-gray-100 dark:border-gray-800" />}
+      <ProviderRow {...row} />
+    </React.Fragment>)}
+  </section>;
+}
+
 function visibleAntigravityModels(usage: AntigravityUsageInfo): AntigravityUsageInfo["models"] {
   try {
     const parsed = JSON.parse(window.localStorage.getItem(HIDDEN_MODELS_STORAGE_KEY) ?? "[]");
@@ -360,6 +374,23 @@ function TrayMenu() {
     }
   }, []);
 
+  const agyRows: TrayAccount[] = agyAccounts.map(account => {
+    const active = agyUsage?.email ? account.email?.toLowerCase() === agyUsage.email.toLowerCase() : account.is_active;
+    return { id: account.id, name: account.name, active, quota: active ? agyQuota(agyUsage) : "",
+      onSelect: active ? undefined : () => void selectProvider("agy", account.id) };
+  });
+  if (agyUsage && !agyRows.some(row => row.active)) {
+    agyRows.push({ id: "agy:current", name: agyUsage.email || "Current login", active: true, quota: agyQuota(agyUsage) });
+  }
+  const claudeRows: TrayAccount[] = (claudeState?.accounts ?? []).map(account => ({
+    id: account.id, name: account.name + (account.needs_login ? " · sign in again" : ""),
+    active: account.matches_login, quota: claudeQuota(account.usage, !account.matches_login),
+    onSelect: account.matches_login || account.needs_login ? undefined : () => void selectProvider("claude", account.id),
+  }));
+  if (claudeState?.current_email && !claudeRows.some(row => row.active)) {
+    claudeRows.push({ id: "claude:current", name: claudeState.current_email, active: true, quota: claudeQuota(claudeState.usage) });
+  }
+
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden rounded-xl border border-gray-200 bg-white text-gray-900 shadow-2xl dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100">
       <div className="flex items-center gap-2 border-b border-gray-100 px-3 py-2 dark:border-gray-800">
@@ -545,24 +576,8 @@ function TrayMenu() {
           })
         )}
 
-        {(agyUsage || agyAccounts.length > 0) && <section className="mt-2 border-t px-2 pt-2 text-xs dark:border-gray-800">
-          <strong>agy</strong>
-          {agyUsage && !agyAccounts.some(account => !!agyUsage.email && account.email?.toLowerCase() === agyUsage.email.toLowerCase()) &&
-            <ProviderRow name={agyUsage.email || "Current login"} quota={agyQuota(agyUsage)} active />}
-          {agyAccounts.map(account => {
-            const active = !!agyUsage?.email && account.email?.toLowerCase() === agyUsage.email.toLowerCase();
-            return <ProviderRow key={account.id} name={account.name} quota={active ? agyQuota(agyUsage) : ""} active={active}
-              onSelect={active ? undefined : () => void selectProvider("agy", account.id)} />;
-          })}
-        </section>}
-        {claudeState && (claudeState.current_email || claudeState.accounts.length > 0) && <section className="mt-2 border-t px-2 pt-2 text-xs dark:border-gray-800">
-          <strong>Claude Code</strong>
-          {claudeState.current_email && !claudeState.accounts.some(account => account.matches_login) &&
-            <ProviderRow name={claudeState.current_email} quota={claudeQuota(claudeState.usage)} active />}
-          {claudeState.accounts.map(account => <ProviderRow key={account.id}
-            name={account.name + (account.needs_login ? " · sign in again" : "")} quota={claudeQuota(account.usage, !account.matches_login)}
-            active={account.matches_login} onSelect={account.matches_login || account.needs_login ? undefined : () => void selectProvider("claude", account.id)} />)}
-        </section>}
+        <ProviderTraySection title="agy" rows={agyRows} />
+        <ProviderTraySection title="Claude Code" rows={claudeRows} />
         {antigravityUsage && (
           <div className="mt-2 border-t border-gray-100 px-2 pt-2 dark:border-gray-800">
             <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-gray-500 dark:text-gray-400">

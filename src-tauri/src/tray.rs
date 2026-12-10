@@ -723,14 +723,22 @@ fn append_claude_usage<R: Runtime>(app: &AppHandle<R>, menu: &Menu<R>) -> tauri:
     menu.append(&PredefinedMenuItem::separator(app)?)?;
     menu.append(&MenuItemBuilder::with_id("claude:manage", "Claude Code").build(app)?)?;
     if let Some(view) = state {
-        if !view.accounts.iter().any(|account| account.matches_login) {
+        let mut accounts: Vec<_> = view.accounts.iter().collect();
+        accounts.sort_by_key(|account| !account.matches_login);
+        let mut after_active = false;
+        if !accounts.iter().any(|account| account.matches_login) {
             if let Some(email) = &view.current_email {
                 let label = claude_account_label(email, view.usage.as_ref(), false);
                 menu.append(&CheckMenuItemBuilder::with_id("claude:manage:current", menu_label(&label)).checked(true).build(app)?)?;
+                after_active = true;
             }
         }
-        for account in &view.accounts {
+        for account in accounts {
             let active = account.matches_login;
+            if after_active && !active {
+                menu.append(&PredefinedMenuItem::separator(app)?)?;
+            }
+            after_active = active;
             let mut label = claude_account_label(&account.name, account.usage.as_ref(), !active);
             if account.needs_login { label.push_str(" · sign in again"); }
             let id = if active || account.needs_login { format!("claude:manage:{}", account.id) } else { format!("claude:account:{}", account.id) };
@@ -763,20 +771,28 @@ fn append_agy_usage<R: Runtime>(app: &AppHandle<R>, menu: &Menu<R>) -> tauri::Re
     let cache = AGY_USAGE.lock().ok();
     let usage = cache.as_ref().and_then(|cache| cache.report.as_ref()).and_then(|report| report.as_ref().ok());
     let email = usage.and_then(|report| report.email.as_deref());
-    let mut matched = false;
     if let Some(cache) = cache.as_ref() {
-        for account in &cache.accounts {
-            let active = email.zip(account.email.as_deref()).is_some_and(|(live, saved)| live.eq_ignore_ascii_case(saved));
-            matched |= active;
+        let mut accounts: Vec<_> = cache.accounts.iter().map(|account| {
+            let active = email.map_or(account.is_active, |live| account.email.as_deref().is_some_and(|saved| live.eq_ignore_ascii_case(saved)));
+            (account, active)
+        }).collect();
+        accounts.sort_by_key(|(_, active)| !active);
+        let mut after_active = false;
+        if !accounts.iter().any(|(_, active)| *active) {
+            if let Some(report) = usage {
+                let label = agy_account_label(email.unwrap_or("Current login"), Some(report));
+                menu.append(&CheckMenuItemBuilder::with_id("agy:manage:current", menu_label(&label)).checked(true).build(app)?)?;
+                after_active = true;
+            }
+        }
+        for (account, active) in accounts {
+            if after_active && !active {
+                menu.append(&PredefinedMenuItem::separator(app)?)?;
+            }
+            after_active = active;
             let label = agy_account_label(&account.name, usage.filter(|_| active));
             let id = if active { format!("agy:manage:{}", account.id) } else { format!("agy:account:{}", account.id) };
             menu.append(&CheckMenuItemBuilder::with_id(id, menu_label(&label)).checked(active).build(app)?)?;
-        }
-    }
-    if !matched {
-        if let Some(report) = usage {
-            let label = agy_account_label(email.unwrap_or("Current login"), Some(report));
-            menu.append(&CheckMenuItemBuilder::with_id("agy:manage:current", menu_label(&label)).checked(true).build(app)?)?;
         }
     }
     Ok(())

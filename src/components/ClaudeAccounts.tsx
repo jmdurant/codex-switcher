@@ -1,3 +1,5 @@
+import type { ReactNode } from "react";
+import { sortProviderAccounts, claudeSortWindows, type AccountSort } from "../lib/providerAccountSort";
 import { ProviderAccountSettings } from "./ProviderAccountSettings";
 import { ProviderWarmup } from "./ProviderWarmup";
 import { claudeWarmupWindow } from "../lib/providerWarmup";
@@ -36,7 +38,9 @@ export function ClaudeUsageView({ usage, inactive = false }: { usage: ClaudeUsag
   </div>;
 }
 
-export function ClaudeAccounts({ autoEnabled, onAutoStatus }: {
+export function ClaudeAccounts({ autoEnabled, onAutoStatus, sort, sortControl }: {
+  sort: AccountSort;
+  sortControl: ReactNode;
   autoEnabled: boolean;
   onAutoStatus: (result: { checking: boolean; status: string | null }) => void;
 }) {
@@ -128,6 +132,7 @@ export function ClaudeAccounts({ autoEnabled, onAutoStatus }: {
   }, load);
 
   const button = "rounded-lg border border-gray-300 px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-100 disabled:opacity-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-gray-800";
+  const openClaudeUsage = () => void openExternalUrl("https://claude.ai/settings/usage").catch(error => setError(message(error)));
   const currentAccount = state?.accounts.find(account => account.matches_login);
   const warmup = (account: NonNullable<typeof currentAccount>) => <ProviderWarmup key={account.id} provider="claude" id={account.id}
     disabled={busy || auto.checking || account.needs_login || !!state?.warning || !state?.usage_tracking_enabled}
@@ -139,14 +144,23 @@ export function ClaudeAccounts({ autoEnabled, onAutoStatus }: {
           }}>{removeId === id ? "Confirm remove" : "Remove"}</button>
           {removeId === id && <button className={button} onClick={() => setRemoveId(null)}>Cancel</button>}
   </>;
-  return <section className="mt-8 min-w-0 border-t border-gray-200 pt-6 xl:mt-0 xl:border-t-0 xl:pt-0 dark:border-gray-800" aria-labelledby="claude-heading">
-    <div className="flex flex-wrap items-start justify-between gap-4">
+  const now = Date.now();
+  const savedAccounts = sortProviderAccounts(state?.accounts.filter(account => !account.matches_login) ?? [], sort, account => claudeSortWindows(account, now));
+  return <section className="min-w-0 border-t border-gray-200 pt-2 xl:border-t-0 xl:pt-0 dark:border-gray-800" aria-labelledby="claude-heading">
+    <div className="flex items-center justify-between gap-2">
       <h2 id="claude-heading" className="text-lg font-semibold text-gray-900 dark:text-gray-100">Claude Code</h2>
+      {sortControl}
     </div>
-    <div className="mt-4 rounded-xl border border-gray-200 bg-white p-5 dark:border-gray-700 dark:bg-gray-900">
-      <div className="mb-3 flex items-start justify-between gap-2">
+    <div className={`mt-1 rounded-xl border bg-white px-5 py-3 dark:bg-gray-900 ${state?.current_email || currentAccount ? "border-emerald-400" : "border-gray-200 dark:border-gray-700"}`}>
+      <div className="mb-2 flex items-start justify-between gap-2">
         <div className="min-w-0 break-words">
-          <h3 className="text-sm font-semibold text-gray-900 dark:text-gray-100">Subscription usage</h3>
+          <div className="flex flex-wrap items-baseline gap-x-2">
+            <h3 className="text-sm font-semibold text-gray-900 dark:text-gray-100">Subscription usage</h3>
+            <button type="button" onClick={openClaudeUsage} className="text-xs text-blue-700 hover:underline dark:text-blue-400"
+              title="Review and redeem available resets for the account signed in at claude.ai">
+              Limit resets <span aria-hidden="true">↗</span>
+            </button>
+          </div>
           <p className="mt-1 text-xs text-gray-500">Current CLI login: {state?.current_email ?? "No subscription login found"}</p>
         </div>
         <ProviderAccountSettings provider="Claude" onClose={() => setRemoveId(id => id === currentAccount?.id ? null : id)}>
@@ -163,7 +177,7 @@ export function ClaudeAccounts({ autoEnabled, onAutoStatus }: {
             {state?.usage_tracking_enabled ? "Disable usage tracking" : "Enable usage tracking"}
           </button>
           {currentAccount && removeControls(currentAccount.id)}
-          <button className={button} onClick={() => void openExternalUrl("https://claude.ai/settings/usage").catch((e) => setError(message(e)))}>Open Claude usage</button>
+          <button className={button} onClick={openClaudeUsage}>Open Claude usage</button>
         </ProviderAccountSettings>
       </div>
       {state?.usage ? <ClaudeUsageView usage={state.usage} /> : <p className="text-sm text-gray-500">
@@ -174,21 +188,23 @@ export function ClaudeAccounts({ autoEnabled, onAutoStatus }: {
     {state?.warning && <p role="status" className="mt-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-950/30 dark:text-amber-300">{state.warning}</p>}
     {error && <p role="alert" className="mt-3 rounded-lg bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950/30 dark:text-red-300">{error}</p>}
     {notice && <p role="status" className="mt-3 text-sm text-emerald-700 dark:text-emerald-400">{notice}</p>}
-    {!loading && state?.accounts.length === 0 && <p className="mt-4 text-sm text-gray-500">No Claude Code accounts captured yet.</p>}
-    <div className="mt-4 space-y-3">
-      {state?.accounts.filter(account => !account.matches_login).map((account) => <div key={account.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-gray-200 bg-white p-4 dark:border-gray-700 dark:bg-gray-900">
+    {!loading && state?.accounts.length === 0 && <p className="mt-2 text-sm text-gray-500">No Claude Code accounts captured yet.</p>}
+    <div className="mt-2 space-y-2 empty:hidden">
+      {savedAccounts.map((account) => <div key={account.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-gray-200 bg-white px-4 py-3 dark:border-gray-700 dark:bg-gray-900">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2 text-sm font-medium text-gray-900 dark:text-gray-100">
             <span className="break-all">{account.name}</span>
             {account.is_selected && <span className="text-xs text-emerald-600 dark:text-emerald-400">Selected</span>}
           </div>
           <p className="mt-1 text-xs text-gray-500">{[account.email, account.plan].filter(Boolean).join(" · ")}</p>
-          {warmup(account)}
           {account.needs_login && <p className="mt-1 text-xs text-amber-600">Sign in and capture again to renew this login.</p>}
         </div>
         <div className="flex gap-2">
           <button className={button} disabled={busy || auto.checking || account.needs_login} onClick={() => switchAccount(account.id)}>Switch</button>
-          {removeControls(account.id)}
+          <ProviderAccountSettings provider={account.name + " (Claude)"} onClose={() => setRemoveId(id => id === account.id ? null : id)}>
+            {warmup(account)}
+            {removeControls(account.id)}
+          </ProviderAccountSettings>
         </div>
         <div className="w-full border-t border-gray-100 pt-3 dark:border-gray-800">
           {account.usage ? <ClaudeUsageView usage={account.usage} inactive /> :

@@ -62,7 +62,7 @@ export function CurrentCodexLogin({ accountsRevision, maskedAccountIds, onCaptur
   if (login?.is_managed && login.account.is_active && !login.runtime_error && !error) return null;
   const masked = login?.is_managed && maskedAccountIds.has(login.account.id);
   return (
-    <section className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-gray-200 bg-gray-50 px-4 py-3 dark:border-gray-800 dark:bg-gray-900" aria-label="Current Codex login">
+    <section className="mb-2 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-gray-200 bg-gray-50 px-4 py-3 dark:border-gray-800 dark:bg-gray-900" aria-label="Current Codex login">
       <div className="min-w-0">
         <p className="text-sm font-medium text-gray-900 dark:text-gray-100">
           {login ? login.runtime_verified ? "Codex login verified in the running daemon" : "Codex login found in saved credentials" : "No local Codex login detected"}

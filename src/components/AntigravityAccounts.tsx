@@ -1,3 +1,4 @@
+import { sortProviderAccounts, agySortWindows, type AccountSort } from "../lib/providerAccountSort";
 import { ProviderAccountSettings } from "./ProviderAccountSettings";
 import { ProviderWarmup } from "./ProviderWarmup";
 import { agyWarmupWindow } from "../lib/providerWarmup";
@@ -85,8 +86,12 @@ interface SavedAgyQuota {
   reported_at: string;
 }
 
-function SavedAgyQuotaView({ accountId, refresh, canWarm }: { accountId: string; refresh: number; canWarm: boolean }) {
-  const [report, setReport] = useState<SavedAgyQuota | null>(null);
+function SavedAgyQuotaView({ accountId, refresh, report, onReport }: {
+  accountId: string;
+  refresh: number;
+  report?: SavedAgyQuota | null;
+  onReport: (id: string, report: SavedAgyQuota | null) => void;
+}) {
   const [checking, setChecking] = useState(true);
   useEffect(() => {
     let stopped = false;
@@ -96,7 +101,7 @@ function SavedAgyQuotaView({ accountId, refresh, canWarm }: { accountId: string;
       pending = true;
       try {
         const next = await invokeBackend<SavedAgyQuota | null>("get_saved_agy_quota", { accountId });
-        if (!stopped) setReport(next);
+        if (!stopped) onReport(accountId, next);
       } catch { /* Keep the last successful reading if a refresh fails. */ }
       finally {
         pending = false;
@@ -106,9 +111,8 @@ function SavedAgyQuotaView({ accountId, refresh, canWarm }: { accountId: string;
     void load();
     const timer = window.setInterval(() => void load(), 60_000);
     return () => { stopped = true; window.clearInterval(timer); };
-  }, [accountId, refresh]);
-  return <div className="my-3">
-    {canWarm && <ProviderWarmup provider="agy" id={accountId} getWindow={() => agyWarmupWindow(report?.usage.gemini, Date.parse(report?.reported_at ?? ""))} />}
+  }, [accountId, refresh, onReport]);
+  return <div className="my-2">
     {report ? <>
       <div className="grid gap-2 sm:grid-cols-2">
         <AgyQuota title="Gemini models" group={report.usage.gemini} />
@@ -144,7 +148,8 @@ function defaultVisibleModelIds(models: AntigravityUsageInfo["models"]): Set<str
   );
 }
 
-export function AntigravityAccounts({ autoEnabled, onAutoStatus }: {
+export function AntigravityAccounts({ autoEnabled, onAutoStatus, sort }: {
+  sort: AccountSort;
   autoEnabled: boolean;
   onAutoStatus: (result: { checking: boolean; status: string | null }) => void;
 }) {
@@ -229,6 +234,10 @@ export function AntigravityAccounts({ autoEnabled, onAutoStatus }: {
 
   const visibleModels = usage?.models.filter((model) => !hiddenModelIds.has(model.model_id)) ?? [];
 
+  const [savedReports, setSavedReports] = useState<Record<string, SavedAgyQuota | null>>({});
+  const onReport = useCallback((id: string, report: SavedAgyQuota | null) => {
+    setSavedReports(previous => ({ ...previous, [id]: report }));
+  }, []);
   const agyAccounts = accounts.filter((account) => account.agy_cli);
   const agyAccountId = agyAccounts.find((account) => account.is_active)?.id ?? null;
   const [agyUsage, setAgyUsage] = useState<{ reportedAt: number; accountId: string | null; usage: AgyUsageInfo } | null>(null);
@@ -424,21 +433,22 @@ export function AntigravityAccounts({ autoEnabled, onAutoStatus }: {
                 {deleteCandidate === id ? "Confirm remove" : "Remove"}
               </button>
   );
+  const now = Date.now();
   const accountGroups = [
-    { title: "Saved agy CLI accounts", accounts: agyAccounts.filter(account => account.id !== currentAgyAccount?.id) },
+    { title: "", accounts: sortProviderAccounts(agyAccounts.filter(account => account.id !== currentAgyAccount?.id), sort, account => agySortWindows(savedReports[account.id]?.usage, now)) },
     { title: "Saved Antigravity IDE profiles", accounts: accounts.filter((account) => !account.agy_cli && !account.is_active) },
   ];
 
   return (
-    <section id="antigravity-accounts" className="mt-10 min-w-0 border-t border-gray-200 pt-8 xl:mt-0 xl:border-t-0 xl:pt-0 dark:border-gray-800">
+    <section id="antigravity-accounts" className="min-w-0 border-t border-gray-200 pt-2 xl:border-t-0 xl:pt-0 dark:border-gray-800">
       <div className="flex flex-col gap-4">
         <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">Antigravity / Gemini</h2>
       </div>
 
-      <div className="mt-4 rounded-xl border border-gray-200 bg-white p-5 shadow-sm dark:border-gray-700 dark:bg-gray-900">
-        <div className="mb-3 flex items-start justify-between gap-3">
+      <div className={`mt-1 rounded-xl border bg-white px-5 py-3 shadow-sm dark:bg-gray-900 ${currentAgyUsage?.email || currentAgyAccount ? "border-emerald-400" : "border-gray-200 dark:border-gray-700"}`}>
+        <div className="mb-2 flex items-start justify-between gap-3">
           <div>
-            <h3 className="text-sm font-semibold text-gray-900 dark:text-gray-100">agy quota</h3>
+            <h3 className="text-sm font-semibold text-gray-900 dark:text-gray-100">Subscription usage</h3>
             <p className="mt-1 break-all text-xs text-gray-500 dark:text-gray-400">
               Current CLI login · {currentAgyUsage?.email ?? currentAgyAccount?.email ?? currentAgyAccount?.name ?? "Email unavailable"}
             </p>
@@ -496,8 +506,8 @@ export function AntigravityAccounts({ autoEnabled, onAutoStatus }: {
         )}
       </div>
 
-      {(usage || currentIdeProfile) && <div className="mt-4 rounded-xl border border-emerald-400 bg-white p-5 shadow-sm dark:bg-gray-900">
-        <div className="mb-3 flex items-start justify-between gap-3">
+      {(usage || currentIdeProfile) && <div className="mt-2 rounded-xl border border-emerald-400 bg-white px-5 py-3 shadow-sm dark:bg-gray-900">
+        <div className="mb-2 flex items-start justify-between gap-3">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <span className="inline-flex h-2 w-2 rounded-full bg-green-500" />
@@ -583,7 +593,7 @@ export function AntigravityAccounts({ autoEnabled, onAutoStatus }: {
         {currentIdeProfile && removeControl(currentIdeProfile.id)}
       </div>}
 
-      {notice && <p role="status" className="mt-4 text-sm text-emerald-700 dark:text-emerald-400">{notice}</p>}
+      {notice && <p role="status" className="mt-2 text-sm text-emerald-700 dark:text-emerald-400">{notice}</p>}
       {error && (
         <p className="mt-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-300">
           {error}
@@ -591,36 +601,37 @@ export function AntigravityAccounts({ autoEnabled, onAutoStatus }: {
       )}
 
       {!loading && accounts.length === 0 && !error && (
-        <p className="mt-4 text-sm text-gray-500 dark:text-gray-400">
+        <p className="mt-2 text-sm text-gray-500 dark:text-gray-400">
           No Antigravity sessions captured yet.
         </p>
       )}
 
       {accountGroups.filter((group) => group.accounts.length > 0).map((group) => (
-        <div key={group.title} className="mt-4 space-y-3">
+        <div key={group.title} className="mt-2 space-y-2">
           {group.title && <h3 className="text-sm font-semibold text-gray-900 dark:text-gray-100">{group.title}</h3>}
           {group.accounts.map((account) => (
-            <div key={account.id} className="rounded-xl border border-gray-200 bg-white p-5 transition-all duration-200 hover:border-gray-300 dark:border-gray-700 dark:bg-gray-900 dark:hover:border-gray-600">
-              <div className="flex min-w-0 flex-1 items-start gap-2">
-                <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2">
-                  <span className="truncate text-sm font-medium text-gray-900 dark:text-gray-100">
-                    {account.name}
-                  </span>
-
+            <div key={account.id} className="rounded-xl border border-gray-200 bg-white px-5 py-3 transition-all duration-200 hover:border-gray-300 dark:border-gray-700 dark:bg-gray-900 dark:hover:border-gray-600">
+              <div className={account.agy_cli ? "flex flex-wrap items-center justify-between gap-2" : undefined}>
+                <div className="min-w-0">
+                  <p className="truncate text-sm font-medium text-gray-900 dark:text-gray-100">{account.name}</p>
+                  {account.email && account.email !== account.name && <p className="truncate text-xs text-gray-500 dark:text-gray-400">{account.email}</p>}
                 </div>
-                {account.email && account.email !== account.name && <p className="truncate text-xs text-gray-500 dark:text-gray-400">{account.email}</p>}
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => void switchAccount(account.id)}
+                    disabled={workingId !== null || capturing || auto.checking}
+                    className="rounded-lg border border-gray-300 px-3 py-1.5 text-sm font-medium text-gray-700 transition-colors hover:bg-gray-100 disabled:opacity-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-gray-800"
+                  >
+                    {workingId === account.id ? "Switching..." : account.agy_cli ? "Switch" : "Switch IDE"}
+                  </button>
+                  {account.agy_cli ? <ProviderAccountSettings provider={account.name + " (agy)"} onClose={() => setDeleteCandidate(id => id === account.id ? null : id)}>
+                    {account.can_warm_inactive && <ProviderWarmup provider="agy" id={account.id}
+                      getWindow={() => agyWarmupWindow(savedReports[account.id]?.usage.gemini, Date.parse(savedReports[account.id]?.reported_at ?? ""))} />}
+                    {removeControl(account.id)}
+                  </ProviderAccountSettings> : removeControl(account.id)}
                 </div>
               </div>
-              {account.agy_cli && <SavedAgyQuotaView accountId={account.id} refresh={agyRefresh} canWarm={account.can_warm_inactive} />}
-              <button
-                  onClick={() => void switchAccount(account.id)}
-                  disabled={workingId !== null || capturing || auto.checking}
-                  className="rounded-lg border border-gray-300 px-3 py-1.5 text-sm font-medium text-gray-700 transition-colors hover:bg-gray-100 disabled:opacity-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-gray-800"
-                >
-                  {workingId === account.id ? "Switching..." : account.agy_cli ? "Switch agy" : "Switch IDE"}
-              </button>
-              {removeControl(account.id)}
+              {account.agy_cli && <SavedAgyQuotaView onReport={onReport} accountId={account.id} refresh={agyRefresh} report={savedReports[account.id]} />}
             </div>
           ))}
         </div>
