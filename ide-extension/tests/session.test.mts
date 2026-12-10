@@ -119,3 +119,14 @@ test("provider resume preserves explicitly selected permissions and normalizes a
     assert.equal(resumeInvocation(tool, id).args.includes("--dangerously-skip-permissions"), false);
   }
 });
+
+test("subsequent Claude handoffs use the live copy and preserve its launch options", () => {
+  const parent = "01991234-1234-7123-8123-123456789abc";
+  const copy = "01991234-1234-7123-8123-123456789def";
+  const launch = { executable: "claude", args: ["--model", "sonnet"] };
+  const invocation = resumeInvocation("claude", parent, undefined, launch, copy);
+  assert.equal(sessionIdFromCommand(invocation.commandLine), copy);
+  assert.deepEqual(launchFromCommand(invocation.commandLine), launch);
+  assert.equal(hasShellSafeArguments(invocation), true);
+  assert.throws(() => resumeInvocation("claude", parent, undefined, launch, parent));
+});

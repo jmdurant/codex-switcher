@@ -115,6 +115,7 @@ pub fn run() {
             commands::claude::auto_switch_claude_account,
             commands::antigravity::auto_switch_agy_account,
             commands::antigravity::get_agy_usage,
+            commands::antigravity::get_saved_agy_quota,
             commands::claude::delete_claude_account,
             commands::claude::set_claude_usage_tracking,
             capture_current_antigravity_account,

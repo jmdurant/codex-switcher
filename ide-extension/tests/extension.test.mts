@@ -188,6 +188,7 @@ function execution(command: string) {
 
 async function scenario(options: {
   provider?: "agy" | "claude";
+  quotaCopy?: "reporter" | "other";
   unresolved?: boolean; unsupported?: boolean; retryWrite?: boolean; repurposed?: boolean; interruptedBatch?: boolean; updatePromptAtReady?: boolean;
   launchMode?: string; expectedYolo?: boolean;
   capturedStatus?: string; readyText?: string; phase?: string; disableBeforeReady?: boolean; disabledAtCapture?: boolean;
@@ -315,7 +316,7 @@ async function scenario(options: {
     owners = [];
     goalChanges = options.beforeLaunch ?? {};
     if (options.disableBeforeReady) await fs.writeFile(path.join(root, ".codex-switcher", "settings.json"), JSON.stringify({continue_interrupted_goals:false}));
-    await fs.writeFile(requestPath, JSON.stringify({ ...request, phase: options.phase ?? "ready", completedAtMs: Date.now() }));
+    await fs.writeFile(requestPath, JSON.stringify({ ...request, phase: options.phase ?? "ready", claudeQuotaHandoff: !!options.quotaCopy, continueClaudeSession: options.quotaCopy === "reporter" ? id : undefined, completedAtMs: Date.now() }));
     intervals.get(250)!();
     if (options.phase === "cancelled") {
       await until(() => messages.some(s => s.includes("Discarded cancelled")));
@@ -325,7 +326,16 @@ async function scenario(options: {
       const outcomeFiles = () => fs.readdir(path.join(bridge, "outcomes")).catch(() => [] as string[]);
       await until(async () => (await outcomeFiles()).some(name => name.startsWith(requestId) && name.endsWith("-dispatched.json")));
       if (options.provider) {
-        assert.deepEqual(launches[0], providerCommand.split(" "));
+        if (options.quotaCopy) {
+          const copyId = launches[0][5];
+          assert.match(copyId, /^[0-9a-f-]{36}$/);
+          assert.notEqual(copyId, id);
+          assert.deepEqual(launches[0], ["claude", "--resume", id, "--fork-session", "--session-id", copyId,
+            ...(options.quotaCopy === "reporter" ? ["Continue"] : [])]);
+          intervals.get(250)!();
+          await new Promise(resolve => setTimeout(resolve, 20));
+          assert.equal(launches.length, 1);
+        } else assert.deepEqual(launches[0], providerCommand.split(" "));
         assert.deepEqual(sent, []);
         return;
       }
@@ -439,6 +449,8 @@ test("two unlinked terminals sharing a directory are excluded from interruption"
 test("recovered terminals use session cwd when shell cwd is stale", () => scenario({autoDiscover:true,recovered:true,staleShellCwd:true}));
 test("a resumed command exiting during startup is reported as failure", () => scenario({exitStartup:true}));
 test("Claude terminal capture resumes the exact conversation after a successful switch", () => scenario({ provider: "claude" }));
+test("quota handoff forks and continues the reporting session once", () => scenario({ provider: "claude", quotaCopy: "reporter" }));
+test("quota handoff reopens a sibling without starting another turn", () => scenario({ provider: "claude", quotaCopy: "other" }));
 test("agy terminal capture resumes the exact conversation after a successful switch", () => scenario({ provider: "agy" }));
 test("a cancelled Claude switch sends no resume command", () => scenario({ provider: "claude", phase: "cancelled" }));
 

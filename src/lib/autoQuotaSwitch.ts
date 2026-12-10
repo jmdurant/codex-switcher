@@ -83,8 +83,10 @@ export async function findAutoQuotaSwitch(source: AutoQuotaSource, excludedIds: 
       return undefined;
     }
   }
-  const verified = selectAutoQuotaOption([freshActive, freshTarget], source.now(), excludedIds, policy);
-  if (!verified) {
+  const latestIds = new Set(latestAccounts.map(account => account.id));
+  const alternatives = refreshed.filter(account => !account.is_active && account.id !== freshTarget.id && latestIds.has(account.id));
+  const verified = selectAutoQuotaOption([freshActive, freshTarget, ...alternatives], source.now(), excludedIds, policy);
+  if (!verified || verified.account.id !== freshTarget.id) {
     trace("verification_rejected", { activeId: active.id, targetId: choice.account.id,
       active: quotaOption(freshActive, source.now()).remaining, target: quotaOption(freshTarget, source.now()).remaining });
     return undefined;

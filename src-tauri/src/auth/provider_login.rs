@@ -370,6 +370,61 @@ fn add_isolated_agy() -> Result<()> {
     super::antigravity::save_additional_agy_account(email, &credential)
 }
 
+/// Run the CLI's quota command with a saved login on a private Secret Service bus.
+#[cfg(target_os = "linux")]
+pub(super) fn isolated_agy_quota(credential: &[u8]) -> Result<(super::antigravity_cli::AgyUsageInfo, Option<Vec<u8>>)> {
+    use std::io::{Seek, Write};
+    use std::process::Stdio;
+    let folder = tempfile::tempdir()?;
+    let home = folder.path();
+    let mut input = tempfile::tempfile()?;
+    input.write_all(credential)?;
+    input.rewind()?;
+    let mut command = Command::new("dbus-run-session");
+    command.args(["--", "/bin/sh", "-ec", r#"
+        test -n "$DBUS_SESSION_BUS_ADDRESS" && test "$DBUS_SESSION_BUS_ADDRESS" != "$SWITCHER_PARENT_BUS"
+        head -c 32 /dev/urandom | base64 | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+        exec "$1" --agy-isolated-quota
+    "#, "agy-quota"])
+        .arg(std::env::current_exe()?)
+        .env("SWITCHER_PARENT_BUS", std::env::var_os("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default())
+        .env("HOME", home).env("XDG_RUNTIME_DIR", home)
+        .env("XDG_CONFIG_HOME", home.join("config")).env("XDG_CACHE_HOME", home.join("cache"))
+        .env("XDG_DATA_HOME", home.join("data")).env("XDG_STATE_HOME", home.join("state"))
+        .env("GNOME_KEYRING_CONTROL", home.join("keyring")).env("PATH", super::antigravity_cli::agy_path()?)
+        .current_dir(home).stdin(Stdio::from(input));
+    let result = super::claude::run_command(&mut command, 30)?;
+    ensure!(result.status.success(), "Saved agy quota unavailable");
+    let refreshed = match std::fs::read(home.join("refreshed-login")) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    Ok((serde_json::from_slice(&result.stdout)?, refreshed))
+}
+
+#[cfg(target_os = "linux")]
+pub fn print_isolated_agy_quota() -> Result<()> {
+    use std::io::Read;
+    let bus = std::env::var("DBUS_SESSION_BUS_ADDRESS")?;
+    ensure!(!bus.is_empty() && bus != std::env::var("SWITCHER_PARENT_BUS")?, "A private bus is required");
+    let mut credential = Vec::new();
+    std::io::stdin().take(1024 * 1024).read_to_end(&mut credential)?;
+    ensure!(!credential.is_empty(), "Missing saved login");
+    let service = secret_service::blocking::SecretService::connect(secret_service::EncryptionType::Dh)?;
+    let collection = service.get_default_collection()?;
+    ensure!(collection.get_all_items()?.is_empty(), "Expected an empty private keyring");
+    collection.create_item("agy quota", std::collections::HashMap::from([("service", "gemini"), ("username", "antigravity")]),
+        &credential, false, "text/plain")?;
+    let report = super::antigravity_cli::query_usage()?;
+    let refreshed = super::antigravity_cli::read_credential()?;
+    if refreshed != credential {
+        super::atomic::write_private(&std::env::current_dir()?.join("refreshed-login"), &refreshed)?;
+    }
+    serde_json::to_writer(std::io::stdout(), &report)?;
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 pub fn export_isolated_agy_login(file: &Path) -> Result<()> {
     let login = super::antigravity::read_agy_login()?;

@@ -233,7 +233,7 @@ async function pollCapacityRetries(): Promise<void> {
 
 const activeExecutions = new Map<vscode.Terminal, ActiveExecution>();
 const terminalExecutions = new Map<vscode.Terminal, vscode.TerminalShellExecution>();
-const resumeAttempts = new Map<vscode.Terminal, { sessionId?: string; startedAt: number; execution?: vscode.TerminalShellExecution; verified?: boolean; outcomeBase?: string }>();
+const resumeAttempts = new Map<vscode.Terminal, { copyId?: string; sessionId?: string; startedAt: number; execution?: vscode.TerminalShellExecution; verified?: boolean; outcomeBase?: string }>();
 
 function warnAboutUnlinkedCodex(terminal: vscode.Terminal, processId: number): void {
   if (unlinkedCodexNotices.has(processId)) return;
@@ -512,6 +512,19 @@ function refreshDiscovery(diagnostic = false): Promise<void> {
   if (stopped || !enabled()) return Promise.resolve();
   discovering = (async () => {
     await refreshProviderTerminals();
+    for (const [terminal, attempt] of resumeAttempts) {
+      if (!attempt.copyId || attempt.verified) continue;
+      const active = activeExecutions.get(terminal);
+      const pid = active?.terminalProcessId ?? await terminal.processId;
+      if (active?.tool !== "claude" || !pid) continue;
+      const config = process.env.CLAUDE_CONFIG_DIR ?? path.join(os.homedir(), ".claude");
+      const registered = await claudeSessionForTerminal(config, pid, active.cwd);
+      if (registered !== attempt.copyId || resumeAttempts.get(terminal) !== attempt || activeExecutions.get(terminal) !== active) continue;
+      active.sessionId = registered;
+      attempt.verified = true;
+      await recordResumeOutcome(attempt.outcomeBase, "startup_verified");
+      output.appendLine(`Verified Claude copy ${registered} in ${active.cwd}.`);
+    }
     if (process.platform !== "win32") {
       const processes = await discoverUnixCodexProcesses(diagnostic
         ? (pid, outcome) => output.appendLine(`Capture discovery: native PID ${pid} ${outcome}.`)
@@ -807,6 +820,7 @@ async function captureRequest(request: BridgeRequest): Promise<void> {
     ideKind,
     ideProcessId: process.pid,
     createdAtMs: Date.now(),
+    supportsClaudeCopy: true,
     capturedSessions: sessions.length,
     sessions,
     diagnostics,
@@ -849,7 +863,7 @@ async function waitUntilIdle(terminal: vscode.Terminal): Promise<void> {
   if (terminalExecutions.has(terminal)) throw new Error("Original terminal is still executing; refusing to send a shell command.");
 }
 
-async function executeResume(terminal: vscode.Terminal, session: CapturedSession, outcomeBase?: string): Promise<void> {
+async function executeResume(terminal: vscode.Terminal, session: CapturedSession, outcomeBase?: string, copy?: { id: string; run: boolean }): Promise<void> {
   await waitUntilIdle(terminal);
   if (session.tool === "codex" && session.sessionId && cleanupDialogs()) {
     const before = await within(codexReader.readGoal(session.sessionId, session.cwd), 4000);
@@ -864,7 +878,7 @@ async function executeResume(terminal: vscode.Terminal, session: CapturedSession
   if (launch) for (let i = 0; i < launch.args.length; i++) {
     if (launch.args[i] === "--cd" || launch.args[i] === "-C") launch.args[++i] = session.cwd;
   }
-  const invocation = resumeInvocation(session.tool, session.sessionId, session.yolo, launch);
+  const invocation = resumeInvocation(session.tool, session.sessionId, session.yolo, launch, copy?.id, copy?.run);
   const integrationDeadline = Date.now() + 5000;
   while (!terminal.shellIntegration && Date.now() < integrationDeadline) {
     await new Promise(resolve => setTimeout(resolve, 100));
@@ -872,7 +886,7 @@ async function executeResume(terminal: vscode.Terminal, session: CapturedSession
   if (!terminal.shellIntegration && !hasShellSafeArguments(invocation)) {
     throw new Error("Enable terminal shell integration to restore the captured launch options safely.");
   }
-  resumeAttempts.set(terminal, { sessionId: session.sessionId, startedAt: Date.now(), outcomeBase });
+  resumeAttempts.set(terminal, { copyId: copy?.id, sessionId: copy?.id ?? session.sessionId, startedAt: Date.now(), outcomeBase });
   await recordResumeOutcome(outcomeBase, "dispatched");
   if (terminal.shellIntegration) {
     terminal.shellIntegration.executeCommand(invocation.executable, invocation.args);
@@ -882,7 +896,7 @@ async function executeResume(terminal: vscode.Terminal, session: CapturedSession
   terminal.sendText(invocation.commandLine, true);
 }
 
-async function resumeSession(session: CapturedSession, outcomeBase?: string): Promise<void> {
+async function resumeSession(session: CapturedSession, outcomeBase?: string, copy?: { id: string; run: boolean }): Promise<void> {
   if (!RESUME_TOOLS.includes(session.tool) || !path.isAbsolute(session.cwd) || (session.sessionId !== undefined && !SESSION_ID.test(session.sessionId))) throw new Error("Invalid captured session.");
   if (!session.sessionId) throw new Error("Conversation ID unknown. Choose the conversation manually.");
   // A shell PID survives command changes. Leave the original shell under the
@@ -912,7 +926,7 @@ async function resumeSession(session: CapturedSession, outcomeBase?: string): Pr
       pendingGoals.set(terminal, { sessionId: session.sessionId, goal: session.goal, expiresAt: Date.now() + 60000, checking: false, timer, allowBlockedNetworkGoal: goal?.status === "blocked" });
     }
   }
-  try { await executeResume(terminal, session, outcomeBase); }
+  try { await executeResume(terminal, session, outcomeBase, copy); }
   catch (error) { resumeAttempts.delete(terminal); cleanupLaunches.delete(terminal); clearDialogCleaner(terminal); clearPendingGoal(terminal); throw error; }
 }
 
@@ -942,7 +956,9 @@ async function resumeResponse(
       continue;
     }
     try {
-      await resumeSession(session, outcomeBase);
+      const copy = session.tool === "claude" && request.claudeQuotaHandoff === true
+        ? { id: crypto.randomUUID(), run: request.continueClaudeSession === session.sessionId } : undefined;
+      await resumeSession(session, outcomeBase, copy);
       output.appendLine(`Sent ${session.tool} resume command in ${session.cwd}; startup is not yet verified.`);
     } catch (error) {
       await recordResumeOutcome(outcomeBase, "failed");

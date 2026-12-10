@@ -437,6 +437,7 @@ function TrayMenu() {
       </div>
 
       <div className="flex-1 overflow-y-auto p-1.5">
+        <strong className="block px-2 text-xs">Codex</strong>
         {loading ? (
           <div className="px-2 py-6 text-center text-xs text-gray-500 dark:text-gray-400">
             Loading...

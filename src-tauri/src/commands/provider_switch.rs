@@ -155,7 +155,8 @@ pub async fn switch_running_provider_account(
     provider: Provider,
     account_id: String,
 ) -> Result<String, String> {
-    let result = coordinated(provider, account_id)
+    let _guard = SWITCH_SEQUENCE_LOCK.lock().await;
+    let result = coordinated(provider, account_id, None)
         .await
         .map_err(|e| format!("{e:#}"));
     match provider {
@@ -165,8 +166,17 @@ pub async fn switch_running_provider_account(
     result
 }
 
-async fn coordinated(provider: Provider, account_id: String) -> Result<String> {
+pub(super) async fn automatic_claude() -> Result<crate::auth::ProviderSwitchOutcome> {
+    use crate::auth::ProviderSwitchOutcome;
     let _guard = SWITCH_SEQUENCE_LOCK.lock().await;
+    match tokio::task::spawn_blocking(claude::auto_switch_plan).await?? {
+        claude::AutoSwitchPlan::Waiting(reason) => Ok(ProviderSwitchOutcome::Waiting(reason)),
+        claude::AutoSwitchPlan::Ready { source, target, reporter } =>
+            coordinated(Provider::Claude, target, Some((source, reporter))).await.map(ProviderSwitchOutcome::Switched),
+    }
+}
+
+async fn coordinated(provider: Provider, account_id: String, quota_source: Option<(String, Option<String>)>) -> Result<String> {
     let _process_guard = crate::auth::operation::lock_file(
         &crate::auth::get_config_dir()?.join("switch-sequence.lock"),
     )?;
@@ -176,8 +186,14 @@ async fn coordinated(provider: Provider, account_id: String) -> Result<String> {
         provider.jobs()
     })
     .await??;
+    let quota_handoff = quota_source.is_some();
+    let reporter = quota_source.as_ref().and_then(|(_, reporter)| reporter.clone());
+    let activate = move || match quota_source {
+        Some((source, _)) => claude::activate_auto_target(&source, &account_id),
+        None => provider.activate(&account_id),
+    };
     if before.is_empty() {
-        tokio::task::spawn_blocking(move || provider.activate(&account_id)).await??;
+        tokio::task::spawn_blocking(activate).await??;
         return Ok("Account switched.".into());
     }
     let preparation = ide_bridge::prepare_ide_resume(provider.name().into())
@@ -185,12 +201,16 @@ async fn coordinated(provider: Provider, account_id: String) -> Result<String> {
         .map_err(anyhow::Error::msg)?;
     let request = preparation.request_id.context(format!("No linked {} IDE session. Close the running standalone terminals or link them in a supported IDE before switching.", provider.name()))?;
     let mut stopped = Vec::new();
+    let mut continue_session = None;
     let result: Result<()> = async {
         ensure!(
             preparation.diagnostics.is_empty(),
             "{}",
             preparation.diagnostics.join(" ")
         );
+        if quota_handoff {
+            ide_bridge::require_claude_copy_support(&request)?;
+        }
         let sessions = ide_bridge::captured_terminal_sessions(&request, provider.name())?;
         ensure!(
             sessions
@@ -201,6 +221,11 @@ async fn coordinated(provider: Provider, account_id: String) -> Result<String> {
                 == sessions.len(),
             "Multiple terminals are attached to the same conversation."
         );
+        continue_session = match reporter {
+            Some(digest) => sessions.iter().map(|(_, id)| *id).find(|id| claude::hash(&id.to_string()) == digest),
+            None if sessions.len() == 1 => Some(sessions[0].1),
+            None => None,
+        };
         let terminals: Vec<_> = sessions.iter().map(|(pid, _)| *pid).collect();
         ensure!(
             terminals.len() == preparation.captured_sessions,
@@ -254,7 +279,7 @@ async fn coordinated(provider: Provider, account_id: String) -> Result<String> {
                     closed.push(terminal);
                     remaining.remove(&pid);
                 }
-                provider.activate(&account_id)
+                activate()
             })();
             (closed, result)
         })
@@ -266,7 +291,7 @@ async fn coordinated(provider: Provider, account_id: String) -> Result<String> {
     if !stopped.is_empty() && stopped.len() != preparation.captured_sessions {
         ide_bridge::retain_stopped_sessions(&request, &stopped)?;
     }
-    let completion = ide_bridge::complete_ide_resume_internal(&request, !stopped.is_empty(), false)
+    let completion = ide_bridge::finish_ide_resume(&request, !stopped.is_empty(), false, quota_handoff && result.is_ok(), continue_session)
         .await
         .map_err(|err| {
             anyhow!(

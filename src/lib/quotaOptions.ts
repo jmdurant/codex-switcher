@@ -88,15 +88,21 @@ export function selectAutoQuotaOption(accounts: AccountWithUsage[], now = Date.n
   const candidates = accounts.filter(a => a.auth_mode === "chat_g_p_t" && !a.is_active && !excludedIds.has(a.id));
   // Stay on an expiring window, even below 10%, until either limit exhausts.
   if (expiringFiveHourReset(active, now, policy) !== null) return undefined;
-  const expiring = candidates.map(account => ({ account, reset: expiringFiveHourReset(account, now, policy) }))
-    .filter((entry): entry is { account: AccountWithUsage; reset: number } => entry.reset !== null)
-    .sort((a, b) => a.reset - b.reset || a.account.id.localeCompare(b.account.id))[0];
-  if (expiring) return quotaOption(expiring.account, now);
+  const available = rankQuotaOptions(candidates, now).filter(option => option.available);
+  const healthy = available.filter(option => !option.low);
+  // Reserve and deadline preferences apply within the healthy pool. A nearly
+  // exhausted account is a last resort, even if it has the next reset.
+  const pool = healthy.length ? healthy : available;
+  const expiring = pool.filter(option => !option.low || (!current.available && !healthy.length))
+    .map(option => ({ option, reset: expiringFiveHourReset(option.account, now, policy) }))
+    .filter((entry): entry is { option: ReturnType<typeof quotaOption>; reset: number } => entry.reset !== null)
+    .sort((a, b) => a.reset - b.reset || a.option.account.id.localeCompare(b.option.account.id))[0];
+  if (expiring) return expiring.option;
   if (current.available) return undefined;
   if (policy.useExpiringFiveHourQuota) {
-    const reserve = rankQuotaOptions(candidates, now).find(option => option.available && !option.windows.some(w => w.label === "5-hour"));
-    if (reserve) return reserve;
+    // Between due windows, maximize usable quota. The weekly reserve breaks a tie.
+    return pool.sort((a, b) => (b.remaining! - a.remaining!) ||
+      Number(a.windows.some(w => w.label === "5-hour")) - Number(b.windows.some(w => w.label === "5-hour")))[0];
   }
-  return rankQuotaOptions(candidates, now)
-    .find(option => option.available);
+  return pool[0];
 }

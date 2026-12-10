@@ -75,9 +75,9 @@ The intended sequence is **Non-Pro 1 → Pro → Non-Pro 2 → Pro**, with these
    range, choosing the earliest deadline first. Stay until either limiting window
    reaches 0% or the short window resets. Another account entering the range does
    not displace the selected account.
-5. On exhaustion, prefer another due five-hour account. Otherwise use a verified
-   weekly-only reserve. If none is available, any usable alternative can keep work
-   moving. No quota is fabricated and no banked reset is redeemed automatically.
+5. On exhaustion, prefer another due five-hour account. Prefer healthy candidates (above 10% in every window) over low ones.
+   Between deadlines choose the most remaining quota in the limiting window.
+   Weekly-only reserves win ties. No quota is fabricated and no banked reset is redeemed automatically.
 6. Existing automatic and timed warm-ups skip five-hour accounts while this mode
    manages them. Explicit manual warm-up remains available and can disturb the
    intended spacing. Already-running windows retain their deadlines; warming them

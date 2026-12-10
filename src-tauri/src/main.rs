@@ -4,6 +4,13 @@
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
     #[cfg(target_os = "linux")]
+    if args.get(1).is_some_and(|v| v == "--agy-isolated-quota") {
+        if codex_switcher_lib::auth::provider_login::print_isolated_agy_quota().is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(target_os = "linux")]
     if args.get(1).is_some_and(|v| v == "--agy-save-isolated-login") {
         let Some(file) = args.get(2) else { std::process::exit(2) };
         if let Err(error) = codex_switcher_lib::auth::provider_login::export_isolated_agy_login(std::path::Path::new(file)) {

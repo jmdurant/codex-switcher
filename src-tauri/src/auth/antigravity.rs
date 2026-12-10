@@ -502,6 +502,48 @@ fn recover_agy_switch(store: &mut AntigravityAccountsStore) -> Result<()> {
     save_store(store)
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SavedAgyQuota {
+    pub usage: super::antigravity_cli::AgyUsageInfo,
+    pub reported_at: DateTime<Utc>,
+}
+
+fn quota_path(id: &str) -> Result<PathBuf> {
+    Ok(get_config_dir()?.join("agy-quota").join(format!("{}.json", Uuid::parse_str(id)?)))
+}
+
+fn store_quota(id: &str, usage: super::antigravity_cli::AgyUsageInfo) -> Result<SavedAgyQuota> {
+    let report = SavedAgyQuota { usage, reported_at: Utc::now() };
+    super::atomic::write_private(&quota_path(id)?, &serde_json::to_vec(&report)?)?;
+    Ok(report)
+}
+
+pub fn saved_agy_quota(id: &str) -> Result<Option<SavedAgyQuota>> {
+    let store = load_store()?;
+    let account = store.accounts.iter().find(|a| a.id == id && a.agy_cli).context("Unknown agy account")?;
+    let cached: Option<SavedAgyQuota> = fs::read(quota_path(id)?).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    #[cfg(target_os = "linux")]
+    if store.active_agy_account_id.as_deref() != Some(id) && store.pending_agy_account_id.is_none()
+        && cached.as_ref().is_none_or(|q| Utc::now() - q.reported_at >= chrono::Duration::minutes(1)) {
+        let credential = BASE64.decode(&account.credential_base64)?;
+        if let Ok((mut usage, refreshed)) = super::provider_login::isolated_agy_quota(&credential) {
+            let _lock = lock_operations()?;
+            let mut latest = load_store()?;
+            let saved = latest.accounts.iter_mut().find(|a| a.id == id && a.agy_cli && a.credential_base64 == account.credential_base64)
+                .context("Saved agy login changed while checking quota")?;
+            if let Some(updated) = refreshed {
+                if latest.active_agy_account_id.as_deref() != Some(id) && latest.pending_agy_account_id.is_none() {
+                    saved.credential_base64 = BASE64.encode(updated);
+                    save_store(&latest)?;
+                }
+            }
+            usage.email.clone_from(&account.email);
+            return store_quota(id, usage).map(Some);
+        }
+    }
+    Ok(cached)
+}
+
 pub fn get_live_agy_usage() -> Result<super::antigravity_cli::AgyUsageInfo> {
     use super::antigravity_cli::{probe_identity, read_credential, read_usage};
     use sha2::{Digest, Sha256};
@@ -510,28 +552,30 @@ pub fn get_live_agy_usage() -> Result<super::antigravity_cli::AgyUsageInfo> {
     let _lock = lock_operations()?;
     let credential = read_credential()?;
     let mut usage = read_usage(&credential)?;
-    if let Some(email) = load_store()
-        .ok()
-        .and_then(|store| agy_email_for_credential(&store, &credential))
+    let store = load_store().ok();
+    if let Some(email) = store.as_ref().and_then(|store| agy_email_for_credential(store, &credential))
     {
         usage.email = Some(email);
-        return Ok(usage);
-    }
-
-    let fingerprint: [u8; 32] = Sha256::digest(&credential).into();
-    let mut cache = VERIFIED_EMAIL.lock().map_err(|_| anyhow::anyhow!("Could not read the verified agy login"))?;
-    if let Some((_, email)) = cache.as_ref().filter(|(known, _)| *known == fingerprint) {
-        usage.email = Some(email.clone());
     } else {
-        let email = probe_identity().ok();
-        anyhow::ensure!(
-            read_credential()? == credential,
-            "The agy login changed while checking its email. Refresh quota to check the new login."
-        );
-        if let Some(email) = email {
-            *cache = Some((fingerprint, email.clone()));
-            usage.email = Some(email);
+        let fingerprint: [u8; 32] = Sha256::digest(&credential).into();
+        let mut cache = VERIFIED_EMAIL.lock().map_err(|_| anyhow::anyhow!("Could not read the verified agy login"))?;
+        if let Some((_, email)) = cache.as_ref().filter(|(known, _)| *known == fingerprint) {
+            usage.email = Some(email.clone());
+        } else {
+            let email = probe_identity().ok();
+            anyhow::ensure!(
+                read_credential()? == credential,
+                "The agy login changed while checking its email. Refresh quota to check the new login."
+            );
+            if let Some(email) = email {
+                *cache = Some((fingerprint, email.clone()));
+                usage.email = Some(email);
+            }
         }
+    }
+    if let Some(account) = store.as_ref().and_then(|store| store.accounts.iter()
+        .find(|a| a.agy_cli && a.email.is_some() && a.email == usage.email)) {
+        let _ = store_quota(&account.id, usage.clone());
     }
     Ok(usage)
 }

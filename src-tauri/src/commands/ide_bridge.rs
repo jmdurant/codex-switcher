@@ -30,6 +30,10 @@ struct IdeBridgeRequest {
     phase: String,
     created_at_ms: u64,
     completed_at_ms: Option<u64>,
+    #[serde(default)]
+    claude_quota_handoff: bool,
+    #[serde(default)]
+    continue_claude_session: Option<Uuid>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -48,6 +52,8 @@ pub struct IdeBridgeClient {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct IdeBridgeResponse {
+    #[serde(default)]
+    supports_claude_copy: bool,
     #[serde(default)]
     diagnostics: Vec<String>,
     version: u8,
@@ -76,6 +82,13 @@ pub struct IdeResumeCompletion {
 
 fn bridge_dir() -> Result<PathBuf> {
     Ok(crate::auth::get_config_dir()?.join("ide-bridge"))
+}
+
+pub(super) fn require_claude_copy_support(request: &str) -> Result<()> {
+    let responses = request_responses(&bridge_dir()?, request, &HashSet::new());
+    anyhow::ensure!(responses.iter().filter(|r| r.captured_sessions > 0).all(|r| r.supports_claude_copy),
+        "Update and reload the IDE companion to enable automatic Claude conversation copies.");
+    Ok(())
 }
 
 /// Only exact session IDs with known owning terminals qualify for agent-driven interruption.
@@ -273,6 +286,8 @@ pub async fn prepare_ide_resume(tool: String) -> Result<IdeResumePreparation, St
         phase: "prepare".to_string(),
         created_at_ms: now_ms(),
         completed_at_ms: None,
+        claude_quota_handoff: false,
+        continue_claude_session: None,
     };
     let request_path = root.join("requests").join(format!("{request_id}.json"));
     write_json(&request_path, &request).map_err(|error| error.to_string())?;
@@ -326,6 +341,16 @@ pub(crate) async fn complete_ide_resume_internal(
     resume: bool,
     reopen_antigravity: bool,
 ) -> Result<IdeResumeCompletion, String> {
+    finish_ide_resume(request_id, resume, reopen_antigravity, false, None).await
+}
+
+pub(super) async fn finish_ide_resume(
+    request_id: &str,
+    resume: bool,
+    reopen_antigravity: bool,
+    claude_quota_handoff: bool,
+    continue_session: Option<Uuid>,
+) -> Result<IdeResumeCompletion, String> {
     let parsed_request_id =
         Uuid::parse_str(request_id).map_err(|_| "IDE resume request ID is invalid".to_string())?;
     if parsed_request_id.to_string() != request_id {
@@ -341,29 +366,33 @@ pub(crate) async fn complete_ide_resume_internal(
 
     let responses = request_responses(&root, &request_id, &HashSet::new());
     request.phase = if resume { "ready" } else { "cancelled" }.to_string();
+    request.claude_quota_handoff = claude_quota_handoff && resume && request.tool == "claude";
+    request.continue_claude_session = continue_session.filter(|_| request.claude_quota_handoff);
     request.completed_at_ms = Some(now_ms());
     write_json(&request_path, &request).map_err(|error| error.to_string())?;
 
-    let resumed_sessions = if resume {
-        responses
-            .iter()
-            .map(|response| response.captured_sessions)
-            .sum()
-    } else {
-        0
-    };
-    let should_reopen_antigravity = resume && request.tool != "claude"
-        && responses
-            .iter()
-            .any(|response| response.captured_sessions > 0 && response.ide_kind == "antigravity");
-    let reopened_antigravity = should_reopen_antigravity
-        && reopen_antigravity
-        && open_antigravity_ide();
+    Ok(resume_completion(&request.tool, resume, reopen_antigravity, &responses, open_antigravity_ide))
+}
 
-    Ok(IdeResumeCompletion {
-        resumed_sessions,
+fn resume_completion(
+    tool: &str,
+    resume: bool,
+    reopen_antigravity: bool,
+    responses: &[IdeBridgeResponse],
+    open_ide: impl FnOnce() -> bool,
+) -> IdeResumeCompletion {
+    if !resume {
+        return IdeResumeCompletion { resumed_sessions: 0, reopened_antigravity: false };
+    }
+    // An agy profile switch may close the editor. Codex stops only its CLI,
+    // so the existing extension host can consume the ready request itself.
+    let reopened_antigravity = tool == "agy" && reopen_antigravity
+        && responses.iter().any(|r| r.captured_sessions > 0 && r.ide_kind == "antigravity")
+        && open_ide();
+    IdeResumeCompletion {
+        resumed_sessions: responses.iter().map(|r| r.captured_sessions).sum(),
         reopened_antigravity,
-    })
+    }
 }
 
 #[cfg(windows)]
@@ -487,10 +516,24 @@ mod tests {
     }
 
     #[test]
+    fn codex_close_and_switch_delivers_resume_without_launching_the_editor() {
+        let captured: IdeBridgeResponse = serde_json::from_value(serde_json::json!({
+            "version": PROTOCOL_VERSION, "requestId": "request", "clientId": "client",
+            "ideKind": "antigravity", "capturedSessions": 1
+        })).unwrap();
+        let responses = [captured];
+        let codex = super::resume_completion("codex", true, true, &responses, || panic!("duplicate IDE launch"));
+        assert_eq!(codex.resumed_sessions, 1);
+        assert!(!codex.reopened_antigravity);
+        assert!(super::resume_completion("agy", true, true, &responses, || true).reopened_antigravity);
+    }
+
+    #[test]
     fn response_collection_is_scoped_to_request_and_expected_client() {
         let root = temp_bridge_dir();
         let responses_dir = root.join("responses");
         let response = IdeBridgeResponse {
+            supports_claude_copy: true,
             diagnostics: Vec::new(),
             version: PROTOCOL_VERSION,
             request_id: "request-a".into(),

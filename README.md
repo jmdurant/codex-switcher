@@ -190,7 +190,7 @@ The browser dashboard serves the same UI and backend actions through `/api/invok
 See [Token Utilization Strategy](TOKEN_UTILIZATION_STRATEGY.md) for the full
 selection policy, expiring five-hour quota rules, banked resets, and examples.
 
-Use **Compare options** above the account list to refresh usage and banked resets
+Use **Compare options** on the active Codex account card to refresh usage and banked resets
 and decide what to do next. Configure automation in **Settings → Quota & switching**;
 the main screen shows a compact status. **Auto-select the best available account** defaults
 to on and checks quota every 30 seconds while the app is open. Explicit saved
@@ -353,11 +353,12 @@ sessions before adding another login.
 **Auto-switch Claude accounts** defaults to on in **Settings → Quota & switching** and switches
 after a reported limit reaches 100% used. The desktop app must be open with usage
 tracking enabled. The alternative needs positive quota in both windows from a
-report no older than five minutes. The switcher waits for Claude Code to exit.
-With the companion extension, click **Switch** while the CLI is running to
-capture the integrated terminal. Exit Claude Code, then click **Switch** again.
-Auto-switch captures the terminal when it finds an eligible switch and retries
-after the session exits.
+report no older than five minutes. With companion 0.2.41 or later, the switcher captures and closes linked Claude
+terminals, activates the selected login, and opens each conversation as a copy
+under that account. This shares the history, including files Claude read, with
+the incoming account. The session that reported exhaustion receives `Continue`
+automatically. Other linked copies open without a new prompt. Standalone Claude
+processes must exit before switching.
 Native macOS Keychain and Unix process
 checks require validation on those systems; the local integration checks were
 performed on Windows with isolated test credentials.
@@ -384,6 +385,9 @@ exit after signing in. If the terminal opens an existing login, enter `/logout`
 first. The switcher saves the current login before starting.
 The **agy quota** card shows the current CLI login's email and 5-hour and weekly quota
 for Gemini models and for Claude and GPT models, with reset times when reported.
+Saved agy cards show the last reported quota per model group. On Linux the desktop
+refreshes inactive logins in a private keyring. Saved Claude cards show the latest
+5-hour and weekly limits reported by Claude Code for that account.
 The system tray shows the same login and remaining quota, refreshed every
 minute and after a switch. The **agy** and **Claude Code** submenus list captured
 accounts and open the account switch in the main window when you select an
@@ -476,10 +480,9 @@ its attempt schedule across restarts, and avoids duplicate auto/timed warm-ups.
 Existing running windows keep their reset times; explicit manual warm-up can
 change the intended spacing.
 
-The rotation prefers **Non-Pro 1 → Pro → Non-Pro 2 → Pro**, using each due
-short-window account down to 0%. It skips the Pro stop when another short-window
-account is already due. "Pro" here means a usable weekly-only reserve according
-to reported quota windows. Banked resets stay manual.
+The rotation uses healthy, due five-hour windows first. Between deadlines it
+selects the account with the most remaining quota in its limiting window.
+Weekly-only accounts win ties. Banked resets stay manual.
 
 First-contact activation is the working assumption, not yet a controlled live
 verification. See [the full strategy](TOKEN_UTILIZATION_STRATEGY.md#preserve-pro-quota-with-staggered-five-hour-rotation)

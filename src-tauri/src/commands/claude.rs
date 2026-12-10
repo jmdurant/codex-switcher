@@ -7,11 +7,7 @@ pub fn refresh_claude_tray(app: tauri::AppHandle) {
 
 #[tauri::command]
 pub async fn auto_switch_claude_account() -> Result<crate::auth::ProviderSwitchOutcome, String> {
-    let _sequence = super::account::SWITCH_SEQUENCE_LOCK.lock().await;
-    tokio::task::spawn_blocking(claude::auto_switch)
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| format!("{e:#}"))
+    super::provider_switch::automatic_claude().await.map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]

@@ -12,7 +12,7 @@ export function ClaudeUsageView({ usage }: { usage: ClaudeUsage }) {
   const windows = [{ label: "5-hour", value: usage.five_hour }, { label: "Weekly", value: usage.seven_day }];
   return <div className="space-y-2">
     {windows.map(({ label, value }) => {
-      if (!value) return null;
+      if (!value) return <p key={label} className="flex justify-between text-xs text-gray-500"><span>{label}</span><span>Unavailable</span></p>;
       const remaining = Math.max(0, Math.min(100, 100 - value.used_percent));
       return <div key={label}>
         <div className="flex justify-between gap-2 text-xs text-gray-600 dark:text-gray-300">
@@ -66,13 +66,10 @@ export function ClaudeAccounts({ autoEnabled, onAutoStatus }: {
     async () => {
       working.current = true;
       try {
-        const result = await ideResume.run("auto", async () => {
-          const outcome = await invokeBackend<ProviderSwitchOutcome>("auto_switch_claude_account");
-          if (outcome.state === "switched") refreshTray();
-          return outcome;
-        });
+        const outcome = await invokeBackend<ProviderSwitchOutcome>("auto_switch_claude_account");
+        if (outcome.state === "switched") refreshTray();
         await load();
-        return result;
+        return outcome.message;
       } finally {
         working.current = false;
       }
@@ -126,14 +123,17 @@ export function ClaudeAccounts({ autoEnabled, onAutoStatus }: {
   }, load);
 
   const button = "rounded-lg border border-gray-300 px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-100 disabled:opacity-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-gray-800";
+  const currentAccount = state?.accounts.find(account => account.matches_login);
+  const removeControls = (id: string) => <>
+          <button className={button} disabled={busy || auto.checking} onClick={() => {
+            if (removeId !== id) { setRemoveId(id); return; }
+            void run("delete_claude_account", { accountId: id }, "Saved account removed. Your Claude login is unchanged.");
+          }}>{removeId === id ? "Confirm remove" : "Remove"}</button>
+          {removeId === id && <button className={button} onClick={() => setRemoveId(null)}>Cancel</button>}
+  </>;
   return <section className="mt-8 min-w-0 border-t border-gray-200 pt-6 xl:mt-0 xl:border-t-0 xl:pt-0 dark:border-gray-800" aria-labelledby="claude-heading">
     <div className="flex flex-wrap items-start justify-between gap-4">
-      <div>
-        <h2 id="claude-heading" className="text-lg font-semibold text-gray-900 dark:text-gray-100">Claude Code</h2>
-        <p className="mt-1 max-w-2xl text-sm text-gray-500 dark:text-gray-400">
-          Use Add Claude account to sign in while Claude Code is running. Quit Claude Code before capturing the current login. Switching can resume linked IDE sessions.
-        </p>
-      </div>
+      <h2 id="claude-heading" className="text-lg font-semibold text-gray-900 dark:text-gray-100">Claude Code</h2>
       <form className="flex flex-wrap gap-2" onSubmit={(event) => { event.preventDefault(); void run("capture_claude_account", { name: name.trim() }, "Claude login captured. Capturing the same account updates its saved login."); }}>
         <input aria-label="Claude account name" placeholder="Account name (optional)" value={name} onChange={(e) => setName(e.target.value)} disabled={busy || auto.checking}
           className="min-w-0 rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100" />
@@ -153,6 +153,7 @@ export function ClaudeAccounts({ autoEnabled, onAutoStatus }: {
           <button disabled={busy || !state || auto.checking} className={button} onClick={() => void run("set_claude_usage_tracking", { enabled: !state?.usage_tracking_enabled }, state?.usage_tracking_enabled ? "Usage tracking disabled; your previous status line was restored." : "Usage tracking enabled. Restart Claude Code and send a message to report usage.")}>
             {state?.usage_tracking_enabled ? "Disable usage tracking" : "Enable usage tracking"}
           </button>
+          {currentAccount && removeControls(currentAccount.id)}
           <button className={button} onClick={() => void openExternalUrl("https://claude.ai/settings/usage").catch((e) => setError(message(e)))}>Open Claude usage</button>
         </div>
       </div>
@@ -166,29 +167,27 @@ export function ClaudeAccounts({ autoEnabled, onAutoStatus }: {
     {notice && <p role="status" className="mt-3 text-sm text-emerald-700 dark:text-emerald-400">{notice}</p>}
     {!loading && state?.accounts.length === 0 && <p className="mt-4 text-sm text-gray-500">No Claude Code accounts captured yet.</p>}
     <div className="mt-4 space-y-3">
-      {state?.accounts.map((account) => <div key={account.id} className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-white p-4 dark:bg-gray-900 ${account.matches_login ? "border-emerald-400" : "border-gray-200 dark:border-gray-700"}`}>
+      {state?.accounts.filter(account => !account.matches_login).map((account) => <div key={account.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-gray-200 bg-white p-4 dark:border-gray-700 dark:bg-gray-900">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2 text-sm font-medium text-gray-900 dark:text-gray-100">
             <span className="break-all">{account.name}</span>
             {account.is_selected && <span className="text-xs text-emerald-600 dark:text-emerald-400">Selected</span>}
-            {account.matches_login && <span className="text-xs text-gray-500">Matches saved login</span>}
           </div>
           <p className="mt-1 text-xs text-gray-500">{[account.email, account.plan].filter(Boolean).join(" · ")}</p>
           {account.needs_login && <p className="mt-1 text-xs text-amber-600">Sign in and capture again to renew this login.</p>}
         </div>
         <div className="flex gap-2">
-          <button className={button} disabled={busy || auto.checking || account.needs_login || account.matches_login} onClick={() => switchAccount(account.id)}>Switch</button>
-          <button className={button} disabled={busy || auto.checking} onClick={() => {
-            if (removeId !== account.id) { setRemoveId(account.id); return; }
-            void run("delete_claude_account", { accountId: account.id }, "Saved account removed. Your Claude login is unchanged.");
-          }}>{removeId === account.id ? "Confirm remove" : "Remove"}</button>
-          {removeId === account.id && <button className={button} onClick={() => setRemoveId(null)}>Cancel</button>}
+          <button className={button} disabled={busy || auto.checking || account.needs_login} onClick={() => switchAccount(account.id)}>Switch</button>
+          {removeControls(account.id)}
+        </div>
+        <div className="w-full border-t border-gray-100 pt-3 dark:border-gray-800">
+          {account.usage ? <ClaudeUsageView usage={account.usage} /> :
+            <p className="text-xs text-gray-500">No 5-hour or weekly quota report for this login yet.</p>}
         </div>
       </div>)}
     </div>
       {ideResume.confirmTarget && <ProviderSwitchDialog provider="Claude Code"
         account={state?.accounts?.find(a => a.id === ideResume.confirmTarget)?.name}
         cancel={ideResume.dismiss} confirm={() => ideResume.confirm(switchAccount)} />}
-    <p className="mt-3 text-xs text-gray-500">Switching manages subscription logins for the current Claude configuration. Terminal or project authentication overrides still take precedence.</p>
   </section>;
 }

@@ -68,6 +68,8 @@ export interface BridgeRequest {
   tool: ResumeTool;
   phase: "prepare" | "ready" | "cancelled";
   createdAtMs: number;
+  claudeQuotaHandoff?: boolean;
+  continueClaudeSession?: string;
   completedAtMs?: number | null;
 }
 
@@ -90,6 +92,7 @@ export interface BridgeResponse {
   ideKind: IdeKind;
   ideProcessId: number;
   createdAtMs: number;
+  supportsClaudeCopy?: boolean;
   capturedSessions: number;
   sessions: CapturedSession[];
   diagnostics?: string[];

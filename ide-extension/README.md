@@ -164,6 +164,10 @@ also invalidates a binding when later `/status` output shows a different ID.
 An unidentified Codex session is excluded from capture regardless of the goal
 continuation setting. For Claude Code and `agy`, the desktop captures the
 integrated terminal before exit and resumes it after the account switch succeeds.
+After a successful Claude quota switch, the companion adds `--fork-session` and
+assigns a new session ID to each copy. It submits `Continue` to the session that
+reported exhaustion and checks the new ID against Claude’s live terminal registration.
+Manual switches and rollback use the ordinary resume command.
 The extension uses `claude --resume <id>` or `agy --conversation <id>` when it
 has the ID. When the ID is unknown, choose the conversation manually after switching. Start the CLI after shell integration is active.
 

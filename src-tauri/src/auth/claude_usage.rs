@@ -25,6 +25,8 @@ pub struct ClaudeWindow {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ClaudeUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reporter: Option<String>,
     pub observed_at: i64,
     pub stale: bool,
     pub five_hour: Option<ClaudeWindow>,
@@ -226,6 +228,7 @@ fn collect(data: &Path, metadata: &Path, input: &Value, now: i64) -> Result<()> 
         write_json(&binding_path, &json!({"identity": current}))?;
     }
     let usage = ClaudeUsage {
+        reporter: session_id.parse::<uuid::Uuid>().ok().map(|id| hash(&id.to_string())),
         observed_at: now,
         stale: false,
         five_hour: window(input.pointer("/rate_limits/five_hour"), now),
@@ -415,13 +418,15 @@ mod tests {
             &json!({"oauthAccount":{"accountUuid":"a","organizationUuid":"org"}}),
         )
         .unwrap();
-        let input = json!({"session_id":"session", "transcript_path":"private", "secret":"not persisted", "rate_limits":{"five_hour":{"used_percentage":25,"resets_at":200}}});
+        let session = uuid::Uuid::new_v4().to_string();
+        let input = json!({"session_id":session, "transcript_path":"private", "secret":"not persisted", "rate_limits":{"five_hour":{"used_percentage":25,"resets_at":200}}});
         collect(dir.path(), &metadata, &input, 100).unwrap();
         let first_path = usage_path(dir.path(), "a:org");
         let first = fs::read_to_string(&first_path).unwrap();
         assert!(
-            !first.contains("private") && !first.contains("secret") && !first.contains("session")
+            !first.contains("private") && !first.contains("secret") && !first.contains(&session)
         );
+        assert_eq!(serde_json::from_str::<UsageRecord>(&first).unwrap().usage.reporter, Some(hash(&session)));
         write_json(
             &metadata,
             &json!({"oauthAccount":{"accountUuid":"b","organizationUuid":"org"}}),
@@ -438,7 +443,7 @@ mod tests {
     #[test]
     fn automatic_switch_requires_recent_exhaustion_and_alternative_headroom() {
         let window = |used_percent| Some(ClaudeWindow { used_percent, resets_at: 200 });
-        let mut usage = ClaudeUsage { observed_at: 100, stale: false, five_hour: window(100.0), seven_day: None };
+        let mut usage = ClaudeUsage { reporter: None, observed_at: 100, stale: false, five_hour: window(100.0), seven_day: None };
         assert!(usage.exhausted());
         assert_eq!(usage.headroom(), None);
         usage.stale = true;

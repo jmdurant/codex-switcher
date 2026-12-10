@@ -24,19 +24,19 @@ impl AgyQuotaPool {
     }
 }
 
-#[derive(serde::Serialize)]
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct AgyQuotaWindow {
     pub remaining_percent: u8,
     pub reset_at: Option<String>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct AgyQuotaGroup {
     pub weekly: Option<AgyQuotaWindow>,
     pub five_hour: Option<AgyQuotaWindow>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct AgyUsageInfo {
     pub email: Option<String>,
     pub gemini: Option<AgyQuotaGroup>,
@@ -59,7 +59,9 @@ fn quota_windows(output: &Value, pool: AgyQuotaPool) -> Option<AgyQuotaGroup> {
             "Five Hour Limit Remaining" => &mut five_hour,
             _ => continue,
         };
-        let percent: u8 = cells.next()?.trim().strip_suffix('%')?.parse().ok()?;
+        let percentage = cells.next()?.trim();
+        if percentage.eq_ignore_ascii_case("disabled") { continue; }
+        let percent: u8 = percentage.strip_suffix('%')?.parse().ok()?;
         let reset_at = cells.next().and_then(|cell| {
             chrono::DateTime::parse_from_rfc3339(cell.trim())
                 .ok()
@@ -124,6 +126,15 @@ pub(super) fn read_usage(credential: &[u8]) -> Result<AgyUsageInfo> {
         read_credential()? == credential,
         "The agy login changed before checking quota"
     );
+    let usage = query_usage()?;
+    ensure!(
+        read_credential()? == credential,
+        "The agy login changed while checking quota"
+    );
+    Ok(usage)
+}
+
+pub(super) fn query_usage() -> Result<AgyUsageInfo> {
     let mut output = tempfile::tempfile()?;
     let mut command = Command::new(provider_executable("agy")?);
     #[cfg(windows)]
@@ -154,10 +165,6 @@ pub(super) fn read_usage(credential: &[u8]) -> Result<AgyUsageInfo> {
             }
         }
     }
-    ensure!(
-        read_credential()? == credential,
-        "The agy login changed while checking quota"
-    );
     output.rewind()?;
     let value = serde_json::from_reader(output.take(128 * 1024))
         .context("agy usage returned invalid JSON")?;
@@ -399,6 +406,15 @@ mod tests {
         .unwrap();
         assert_eq!(partial.weekly.as_ref().unwrap().remaining_percent, 0);
         assert_eq!(quota_remaining(&partial), None);
+    }
+
+    #[test]
+    fn disabled_five_hour_limit_keeps_the_reported_weekly_quota() {
+        let output = serde_json::json!({"status":"SUCCESS","response":
+            "Gemini Models\tWeekly Limit Remaining\t0%\t2026-12-13T14:15:27Z\nGemini Models\tFive Hour Limit Remaining\tdisabled\t"});
+        let group = quota_windows(&output, AgyQuotaPool::Gemini).unwrap();
+        assert_eq!(group.weekly.unwrap().remaining_percent, 0);
+        assert!(group.five_hour.is_none());
     }
 
     #[test]

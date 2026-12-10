@@ -4,6 +4,7 @@
     "windows": [
       {
         "title": "Codex Switcher",
+        "maximized": true,
         "width": 900,
         "height": 700,
         "minWidth": 600,

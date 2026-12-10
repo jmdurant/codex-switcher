@@ -14,7 +14,7 @@ export function CurrentCodexLogin({ accountsRevision, maskedAccountIds, onCaptur
   maskedAccountIds: Set<string>;
   onCaptured: (account: AccountInfo) => Promise<void>;
 }) {
-  const [login, setLogin] = useState<DetectedLogin | null>(null);
+  const [login, setLogin] = useState<DetectedLogin | null>();
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const sequence = useRef(0);
@@ -58,7 +58,8 @@ export function CurrentCodexLogin({ accountsRevision, maskedAccountIds, onCaptur
     } finally { setBusy(false); }
   };
 
-  if (!isTauriRuntime()) return null;
+  if (!isTauriRuntime() || login === undefined) return null;
+  if (login?.is_managed && login.account.is_active && !login.runtime_error && !error) return null;
   const masked = login?.is_managed && maskedAccountIds.has(login.account.id);
   return (
     <section className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-gray-200 bg-gray-50 px-4 py-3 dark:border-gray-800 dark:bg-gray-900" aria-label="Current Codex login">

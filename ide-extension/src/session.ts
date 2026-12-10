@@ -133,6 +133,12 @@ export function sessionIdFromCommand(commandLine: string): string | undefined {
     let tokens: string[];
     try { tokens = literalTokens(commandLine); } catch { return undefined; }
     const options = tool === "agy" ? ["--conversation", "--resume", "-r"] : ["--resume", "-r", "--session-id"];
+    // A fork resumes the parent but runs under the newly assigned session ID.
+    if (tool === "claude" && tokens.includes("--fork-session")) {
+      const index = tokens.indexOf("--session-id");
+      if (index > 0 && UUID.test(tokens[index + 1])) return tokens[index + 1].toLowerCase();
+      return undefined;
+    }
     for (let index = 1; index < tokens.length; index++) {
       const [option, inline] = tokens[index].split("=", 2);
       if (option === "--") break;
@@ -183,13 +189,20 @@ export function yoloFromCommand(commandLine: string): boolean | undefined {
   return mode;
 }
 
-export function resumeInvocation(tool: ResumeTool, sessionId?: string, yolo?: boolean, launch?: ResumeLaunch): ResumeInvocation {
+export function resumeInvocation(tool: ResumeTool, sessionId?: string, yolo?: boolean, launch?: ResumeLaunch, claudeCopyId?: string, continueCopy = true): ResumeInvocation {
   if (sessionId !== undefined && !UUID.test(sessionId)) throw new Error("Invalid session ID.");
+  if (claudeCopyId !== undefined && (tool !== "claude" || !sessionId || !UUID.test(claudeCopyId) || claudeCopyId.toLowerCase() === sessionId.toLowerCase())) {
+    throw new Error("Invalid Claude copy destination.");
+  }
   const executable = launch?.executable ?? tool;
   if (toolFromExecutable(executable) !== tool || /[\r\n\0]/.test(executable)) throw new Error("Invalid saved executable.");
   if (tool !== "codex") {
     const args = sessionId ? [tool === "agy" ? "--conversation" : "--resume", sessionId] : ["--continue"];
     if (launch) args.push(...checkedLaunchArgs(launch, providerOptions[tool], providerFlags[tool]));
+    if (claudeCopyId) {
+      args.push("--fork-session", "--session-id", claudeCopyId);
+      if (continueCopy) args.push("Continue");
+    }
     return { executable, args, commandLine: `${executable} ${args.join(" ")}` };
   }
   const args = ["resume", sessionId ?? "--last", ...(launch ? checkedLaunchArgs(launch) : yolo === true ? ["--yolo"] : [])];
@@ -209,6 +222,8 @@ export function providerLaunch(tokens: readonly string[], tool: "claude" | "agy"
     const token = tokens[index];
     const option = token.split("=")[0];
     const inline = token.includes("=") ? token.slice(option.length + 1) : undefined;
+    if (tool === "claude" && token === "--fork-session") continue;
+    if (tool === "claude" && token === "Continue" && index === tokens.length - 1 && tokens.includes("--fork-session")) continue;
     if (["--continue", "-c"].includes(option) && inline === undefined) continue;
     if (providerFlags[tool].has(token)) { args.push(token); continue; }
     if (providerOptions[tool].has(option)) {

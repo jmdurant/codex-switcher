@@ -58,7 +58,8 @@ function AgyQuota({ title, group }: { title: string; group: AgyQuotaGroup | null
       <h4 className="mb-2 text-sm font-medium text-gray-900 dark:text-gray-100">{title}</h4>
       <div className="space-y-3">
         {windows.map(({ label, value }) => {
-          const percent = value?.remaining_percent;
+          const expired = value?.reset_at && Date.parse(value.reset_at) <= Date.now();
+          const percent = expired ? undefined : value?.remaining_percent;
           const reset = formatModelReset(value?.reset_at ?? null);
           return <div key={label} className="text-xs text-gray-600 dark:text-gray-300">
             <div className="flex items-baseline justify-between gap-2">
@@ -68,12 +69,50 @@ function AgyQuota({ title, group }: { title: string; group: AgyQuotaGroup | null
             {percent !== undefined && <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-gray-100 dark:bg-gray-800">
               <div className={`h-full ${percent <= 10 ? "bg-red-500" : percent <= 30 ? "bg-amber-500" : "bg-emerald-500"}`} style={{ width: `${percent}%` }} />
             </div>}
-            {reset && <p className="mt-1 text-gray-500 dark:text-gray-400">Resets {reset}</p>}
+            {reset && !expired && <p className="mt-1 text-gray-500 dark:text-gray-400">Resets {reset}</p>}
           </div>;
         })}
       </div>
     </div>
   );
+}
+
+interface SavedAgyQuota {
+  usage: AgyUsageInfo;
+  reported_at: string;
+}
+
+function SavedAgyQuotaView({ accountId, refresh }: { accountId: string; refresh: number }) {
+  const [report, setReport] = useState<SavedAgyQuota | null>(null);
+  const [checking, setChecking] = useState(true);
+  useEffect(() => {
+    let stopped = false;
+    let pending = false;
+    const load = async () => {
+      if (pending) return;
+      pending = true;
+      try {
+        const next = await invokeBackend<SavedAgyQuota | null>("get_saved_agy_quota", { accountId });
+        if (!stopped) setReport(next);
+      } catch { /* Keep the last successful reading if a refresh fails. */ }
+      finally {
+        pending = false;
+        if (!stopped) setChecking(false);
+      }
+    };
+    void load();
+    const timer = window.setInterval(() => void load(), 60_000);
+    return () => { stopped = true; window.clearInterval(timer); };
+  }, [accountId, refresh]);
+  return <div className="my-3">
+    {report ? <>
+      <div className="grid gap-2 sm:grid-cols-2">
+        <AgyQuota title="Gemini models" group={report.usage.gemini} />
+        <AgyQuota title="Claude and GPT models" group={report.usage.claude_and_gpt} />
+      </div>
+      <p className="mt-2 text-[11px] text-gray-500">Last reported {new Date(report.reported_at).toLocaleString()}</p>
+    </> : <p className="text-xs text-gray-500">{checking ? "Checking saved quota…" : "No 5-hour or weekly quota report for this login yet."}</p>}
+  </div>;
 }
 
 function compareModelVersions(left: string, right: string): number {
@@ -368,47 +407,54 @@ export function AntigravityAccounts({ autoEnabled, onAutoStatus }: {
 
   if (!isTauriRuntime()) return null;
 
+  const currentAgyAccount = currentAgyUsage?.email
+    ? agyAccounts.find(account => account.email?.toLowerCase() === currentAgyUsage.email?.toLowerCase())
+    : agyAccounts.find(account => account.is_active);
+  const currentIdeProfile = accounts.find(account => !account.agy_cli && account.is_active);
+  const removeControl = (id: string) => (
+              <button
+                onClick={() => void deleteAccount(id)}
+                disabled={workingId !== null || auto.checking}
+                className="rounded-lg px-2 py-1.5 text-sm font-medium text-red-600 transition-colors hover:bg-red-50 disabled:opacity-50 dark:text-red-400 dark:hover:bg-red-950/30"
+              >
+                {deleteCandidate === id ? "Confirm remove" : "Remove"}
+              </button>
+  );
   const accountGroups = [
-    { title: "Saved agy CLI accounts", accounts: agyAccounts },
-    { title: "Saved Antigravity IDE profiles", accounts: accounts.filter((account) => !account.agy_cli) },
+    { title: "Saved agy CLI accounts", accounts: agyAccounts.filter(account => account.id !== currentAgyAccount?.id) },
+    { title: "Saved Antigravity IDE profiles", accounts: accounts.filter((account) => !account.agy_cli && !account.is_active) },
   ];
 
   return (
     <section id="antigravity-accounts" className="mt-10 min-w-0 border-t border-gray-200 pt-8 xl:mt-0 xl:border-t-0 xl:pt-0 dark:border-gray-800">
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between xl:flex-col xl:items-stretch">
-        <div>
-          <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">
-            Antigravity / Gemini
-          </h2>
-          <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
-            Use Capture agy for CLI logins and Capture IDE for editor profiles.
-          </p>
-        </div>
-        <div className="flex w-full flex-wrap gap-2 sm:w-auto">
+      <div className="flex flex-col gap-4">
+        <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">Antigravity / Gemini</h2>
+        <div className="flex w-full flex-wrap items-stretch gap-1 sm:flex-nowrap">
           <input
             value={name}
             onChange={(event) => setName(event.target.value)}
-            placeholder="Account name (optional)"
-            className="min-w-0 flex-1 xl:basis-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 outline-none focus:border-gray-500 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100 sm:w-52"
+            aria-label="agy account name (optional)"
+            placeholder="Account name"
+            className="min-w-20 flex-1 rounded-lg border border-gray-300 bg-white px-2 py-2 text-xs 2xl:px-3 2xl:text-sm text-gray-900 outline-none focus:border-gray-500 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100"
           />
           <button
             onClick={() => void capture(true)}
             disabled={capturing || auto.checking}
-            className="shrink-0 rounded-lg bg-gray-900 px-3 py-2 text-sm font-medium text-white transition-colors hover:bg-gray-800 disabled:opacity-50 dark:bg-gray-100 dark:text-gray-900 dark:hover:bg-gray-200"
+            className="shrink-0 rounded-lg bg-gray-900 px-2 py-2 text-xs 2xl:px-3 2xl:text-sm font-medium text-white transition-colors hover:bg-gray-800 disabled:opacity-50 dark:bg-gray-100 dark:text-gray-900 dark:hover:bg-gray-200"
           >
             {capturing ? "Capturing..." : "Capture agy"}
           </button>
           <button
             onClick={() => void capture(true, true)}
             disabled={capturing || workingId !== null || auto.checking}
-            className="shrink-0 rounded-lg border border-gray-300 px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-100 disabled:opacity-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-gray-800"
+            className="shrink-0 rounded-lg border border-gray-300 px-2 py-2 text-xs 2xl:px-3 2xl:text-sm font-medium text-gray-700 hover:bg-gray-100 disabled:opacity-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-gray-800"
           >
             Add agy account
           </button>
           <button
             onClick={() => void capture(false)}
             disabled={capturing || auto.checking}
-            className="shrink-0 rounded-lg border border-gray-300 px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-100 disabled:opacity-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-gray-800"
+            className="shrink-0 rounded-lg border border-gray-300 px-2 py-2 text-xs 2xl:px-3 2xl:text-sm font-medium text-gray-700 hover:bg-gray-100 disabled:opacity-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-gray-800"
           >
             Capture IDE
           </button>
@@ -420,9 +466,7 @@ export function AntigravityAccounts({ autoEnabled, onAutoStatus }: {
           <div>
             <h3 className="text-sm font-semibold text-gray-900 dark:text-gray-100">agy quota</h3>
             <p className="mt-1 break-all text-xs text-gray-500 dark:text-gray-400">
-              Current CLI login{currentAgyUsage && (
-                <> · <span className="font-medium text-gray-700 dark:text-gray-200">{currentAgyUsage.email ?? "Email unavailable"}</span></>
-              )}
+              Current CLI login · {currentAgyUsage?.email ?? currentAgyAccount?.email ?? currentAgyAccount?.name ?? "Email unavailable"}
             </p>
           </div>
           <button onClick={() => setAgyRefresh((count) => count + 1)} disabled={refreshingAgy}
@@ -436,6 +480,7 @@ export function AntigravityAccounts({ autoEnabled, onAutoStatus }: {
         </div> : <p role="status" className="text-sm text-gray-500 dark:text-gray-400">
           {refreshingAgy ? "Checking agy quota…" : agyUsageError ?? "Quota is unavailable."}
         </p>}
+        {currentAgyAccount && removeControl(currentAgyAccount.id)}
         {!loading && agyAccounts.length < 2 && (
           <p className="mt-3 text-xs text-gray-500 dark:text-gray-400">
             {agyAccounts.length === 0
@@ -445,7 +490,7 @@ export function AntigravityAccounts({ autoEnabled, onAutoStatus }: {
         )}
       </div>
 
-      {usage && <div className="mt-4 rounded-xl border border-emerald-400 bg-white p-5 shadow-sm dark:bg-gray-900">
+      {(usage || currentIdeProfile) && <div className="mt-4 rounded-xl border border-emerald-400 bg-white p-5 shadow-sm dark:bg-gray-900">
         <div className="mb-3 flex items-start justify-between gap-3">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
@@ -458,7 +503,7 @@ export function AntigravityAccounts({ autoEnabled, onAutoStatus }: {
               </div>
             </div>
             <div className="mt-1 text-sm text-gray-500 dark:text-gray-400">
-              {usage?.plan_name ?? "Live model quota"}
+              {[currentIdeProfile?.name, usage?.plan_name].filter(Boolean).join(" · ") || "Live model quota"}
             </div>
           </div>
           <button
@@ -532,6 +577,7 @@ export function AntigravityAccounts({ autoEnabled, onAutoStatus }: {
         ) : (
           <p className="mt-2 text-xs text-gray-500 dark:text-gray-400">No model quota is available from the current Antigravity session.</p>
         )}
+        {currentIdeProfile && removeControl(currentIdeProfile.id)}
       </div>}
 
       {notice && <p role="status" className="mt-4 text-sm text-emerald-700 dark:text-emerald-400">{notice}</p>}
@@ -550,54 +596,30 @@ export function AntigravityAccounts({ autoEnabled, onAutoStatus }: {
       {accountGroups.filter((group) => group.accounts.length > 0).map((group) => (
         <div key={group.title} className="mt-4 space-y-3">
           {group.title && <h3 className="text-sm font-semibold text-gray-900 dark:text-gray-100">{group.title}</h3>}
-          {group.accounts.map((account) => {
-            const active = account.agy_cli && currentAgyUsage?.email
-              ? account.email === currentAgyUsage.email
-              : account.is_active;
-            return (
-            <div
-              key={account.id}
-              className={`rounded-xl border p-5 transition-all duration-200 ${
-                active
-                  ? "border-emerald-400 bg-white shadow-sm dark:bg-gray-900"
-                  : "border-gray-200 bg-white hover:border-gray-300 dark:border-gray-700 dark:bg-gray-900 dark:hover:border-gray-600"
-              }`}
-            >
+          {group.accounts.map((account) => (
+            <div key={account.id} className="rounded-xl border border-gray-200 bg-white p-5 transition-all duration-200 hover:border-gray-300 dark:border-gray-700 dark:bg-gray-900 dark:hover:border-gray-600">
               <div className="flex min-w-0 flex-1 items-start gap-2">
-                {active && <span className="mt-1.5 h-2 w-2 shrink-0 rounded-full bg-green-500" />}
                 <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2">
                   <span className="truncate text-sm font-medium text-gray-900 dark:text-gray-100">
                     {account.name}
                   </span>
-                  {active && (
-                    <span className="rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-xs font-medium text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300">
-                      Active
-                    </span>
-                  )}
+
                 </div>
                 {account.email && account.email !== account.name && <p className="truncate text-xs text-gray-500 dark:text-gray-400">{account.email}</p>}
                 </div>
               </div>
-              {(!active || (account.agy_cli && !currentAgyUsage?.email)) && (
-                <button
+              {account.agy_cli && <SavedAgyQuotaView accountId={account.id} refresh={agyRefresh} />}
+              <button
                   onClick={() => void switchAccount(account.id)}
                   disabled={workingId !== null || capturing || auto.checking}
                   className="rounded-lg border border-gray-300 px-3 py-1.5 text-sm font-medium text-gray-700 transition-colors hover:bg-gray-100 disabled:opacity-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-gray-800"
                 >
                   {workingId === account.id ? "Switching..." : account.agy_cli ? "Switch agy" : "Switch IDE"}
-                </button>
-              )}
-              <button
-                onClick={() => void deleteAccount(account.id)}
-                disabled={workingId !== null || auto.checking}
-                className="rounded-lg px-2 py-1.5 text-sm font-medium text-red-600 transition-colors hover:bg-red-50 disabled:opacity-50 dark:text-red-400 dark:hover:bg-red-950/30"
-              >
-                {deleteCandidate === account.id ? "Confirm remove" : "Remove"}
               </button>
+              {removeControl(account.id)}
             </div>
-            );
-          })}
+          ))}
         </div>
       ))}
 

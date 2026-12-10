@@ -248,6 +248,7 @@ fn tray_popup_position(
 fn build_menu<R: Runtime>(app: &AppHandle<R>, store: &AccountsStore) -> tauri::Result<Menu<R>> {
     let menu = Menu::new(app)?;
 
+    menu.append(&MenuItemBuilder::with_id("codex:manage", "Codex").build(app)?)?;
     if store.accounts.is_empty() {
         menu.append(
             &MenuItemBuilder::with_id("empty", "No accounts configured")
@@ -328,7 +329,7 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
     }
 
     match item_id {
-        OPEN_ITEM_ID => show_main_window(app),
+        OPEN_ITEM_ID | "codex:manage" => show_main_window(app),
         OPEN_CODEX_ITEM_ID => {
             let _ = crate::commands::process::open_codex_app_blocking();
         }

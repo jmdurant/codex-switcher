@@ -187,6 +187,7 @@ function App() {
   const [staggerRunning, setStaggerRunning] = useState(false);
   const staggerRunningRef = useRef(false);
   const staggerModeRef = useRef(false);
+  const [compareOpen, setCompareOpen] = useState(false);
   const [quotaSettingsOpen, setQuotaSettingsOpen] = useState(false);
   const [agyAutoEnabled, setAgyAutoEnabled] = useAutoSwitchPreference("ai-account-switcher.agy-auto-switch", true);
   const [agyAutoStatus, setAgyAutoStatus] = useState<{ checking: boolean; status: string | null }>({ checking: false, status: null });
@@ -2114,8 +2115,8 @@ function App() {
             try { localStorage.setItem("ai-account-switcher.auto-quota-selection-v2", String(enabled)); } catch {}
           }}
         />
-        <div className="grid grid-cols-1 items-start xl:grid-flow-col xl:auto-cols-fr xl:grid-cols-none xl:gap-6">
-          <section aria-labelledby="codex-heading" className="min-w-0">
+        <div className="grid grid-cols-1 items-start xl:grid-cols-3 xl:gap-6">
+          <section aria-labelledby="codex-heading" className="min-w-0 xl:col-span-2">
             <h2 id="codex-heading" className="mb-4 text-lg font-semibold text-gray-900 dark:text-gray-100">Codex</h2>
             <CurrentCodexLogin
               accountsRevision={accounts.map((account) => `${account.id}:${account.is_active}`).join(",")}
@@ -2126,7 +2127,9 @@ function App() {
                 await refreshSingleUsage(account.id).catch(() => {});
               }}
             />
-            <QuotaOptions
+            {!activeAccount && accounts.length > 0 && <button aria-haspopup="dialog" className="mb-4 rounded-lg border px-3 py-2 text-sm dark:text-gray-200" onClick={() => setCompareOpen(true)}>Compare options</button>}
+            {compareOpen && <QuotaOptions
+              onClose={() => setCompareOpen(false)}
               accounts={accounts}
               maskedAccountIds={maskedAccounts}
               busy={switchingId !== null || isForceClosingCodex || forceCloseConfirmOpen || autoQuota.switching}
@@ -2134,16 +2137,10 @@ function App() {
               autoPolicy={autoQuotaPolicy}
               autoStatus={autoQuota.status}
               onSwitch={async (accountId) => {
-                const latest = await checkProcesses();
-                if (!latest) throw new Error("Could not check running Codex sessions. Try again.");
-                if (!latest.can_switch) {
-                  setPendingTraySwitchAccountId(accountId);
-                  setForceCloseConfirmOpen(true);
-                  return;
-                }
+                setCompareOpen(false);
                 await handleSwitch(accountId);
               }}
-            />
+            />}
             {loading && accounts.length === 0 ? (
               <div className="flex flex-col items-center justify-center py-20">
                 <div className="animate-spin h-10 w-10 border-2 border-gray-900 dark:border-gray-100 border-t-transparent rounded-full mb-4"></div>
@@ -2240,6 +2237,7 @@ function App() {
                       </h2>
                       <AccountCard
                         account={activeAccount}
+                        onCompare={() => setCompareOpen(true)}
                         statsRefreshVersion={statsRefreshVersions[activeAccount.id] ?? 0}
                         onSwitch={(force) => void handleSwitch(activeAccount.id, force)}
                         onWarmup={() =>
@@ -2343,7 +2341,7 @@ function App() {
                         </div>
                       </div>
                     </div>
-                    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-1 gap-4">
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                       {visibleOtherAccounts.map((account) => (
                         <AccountCard
                           key={account.id}
@@ -2384,8 +2382,10 @@ function App() {
               </div>
             )}
           </section>
-          <AntigravityAccounts autoEnabled={agyAutoEnabled} onAutoStatus={setAgyAutoStatus} />
-          <ClaudeAccounts autoEnabled={claudeAutoEnabled} onAutoStatus={setClaudeAutoStatus} />
+          <div className="min-w-0 xl:space-y-8">
+            <ClaudeAccounts autoEnabled={claudeAutoEnabled} onAutoStatus={setClaudeAutoStatus} />
+            <AntigravityAccounts autoEnabled={agyAutoEnabled} onAutoStatus={setAgyAutoStatus} />
+          </div>
         </div>
       </main>
 

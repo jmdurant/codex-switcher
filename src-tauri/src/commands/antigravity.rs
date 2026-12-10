@@ -35,6 +35,12 @@ pub async fn get_agy_usage() -> Result<crate::auth::antigravity_cli::AgyUsageInf
 }
 
 #[tauri::command]
+pub async fn get_saved_agy_quota(account_id: String) -> Result<Option<crate::auth::antigravity::SavedAgyQuota>, String> {
+    tokio::task::spawn_blocking(move || crate::auth::antigravity::saved_agy_quota(&account_id))
+        .await.map_err(|error| error.to_string())?.map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
 pub async fn auto_switch_agy_account(
     app: tauri::AppHandle,
 ) -> Result<crate::auth::ProviderSwitchOutcome, String> {

@@ -208,3 +208,18 @@ test("either limiting window at zero triggers a switch", () => {
   a.usage!.primary_used_percent = 100;
   assert.equal(selectAutoQuotaOption([a, account("other", 50)], now)?.account.id, "other");
 });
+
+test("exhaustion between due windows prefers full accounts over the one-percent weekly reserve", async () => {
+  const candidates = [account("active", 0), account("weekly", 1),
+    ...[69, 100, 100, 55].map((left, i) => shortAccount("dual" + i, left, 300, left))];
+  const decision = await findAutoQuotaSwitch(source(candidates), excluded, { ...expiryPolicy, leadMinutes: 15 });
+  assert.equal(decision?.to.id, "dual1");
+});
+
+test("verification rejects a target that fell to one percent while a fuller candidate remains", async () => {
+  const candidates = [account("active", 0), account("reserve", 100), shortAccount("dual", 70, 300, 80)];
+  const inputs = source(candidates), read = inputs.getUsage;
+  let calls = 0;
+  inputs.getUsage = async id => id === "reserve" && ++calls === 2 ? account(id, 1).usage! : read(id);
+  assert.equal(await findAutoQuotaSwitch(inputs, excluded, expiryPolicy), undefined);
+});

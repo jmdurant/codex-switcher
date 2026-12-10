@@ -73,13 +73,13 @@ export function QuotaSettings({ accounts, open, onClose, autoEnabled, autoPolicy
           </select>
         </label>
         <p className="text-xs text-gray-500 dark:text-gray-400">Can switch early even while your current account has plenty of quota. Uses the earliest eligible 5-hour reset, then stays until either limit is exhausted or that window resets, using all remaining quota. Weekly quota must still be available and is consumed too. Cooldowns still apply. This routes your work; it does not generate extra work to spend quota.</p>
-        <p className="text-xs text-gray-500 dark:text-gray-400">Fresh unused five-hour accounts are warmed one at a time, at least one hour apart. This manages their automatic and timed warm-ups; individual warm-up toggles are not required. Weekly-only accounts fill gaps between expiring five-hour accounts. Already-running windows keep their existing reset times.</p>
+        <p className="text-xs text-gray-500 dark:text-gray-400">Fresh unused five-hour accounts are warmed one at a time, at least one hour apart. This manages their automatic and timed warm-ups; individual warm-up toggles are not required. Between expiring windows, the account with the most usable quota fills the gap. Weekly-only accounts win ties. Already-running windows keep their existing reset times.</p>
       </fieldset>
 
     </div>
     {[
       { name: "agy", preference: agyAutoSwitch, detail: "When either model group runs out, switch to a saved account with quota after agy and Antigravity exit." },
-      { name: "Claude", preference: claudeAutoSwitch, detail: "Requires usage tracking, two captured logins, and a recent quota report for the alternate account. Switching waits for Claude Code to exit." },
+      { name: "Claude", preference: claudeAutoSwitch, detail: "Requires usage tracking, two captured logins, and a recent quota report for the alternate account. On exhaustion, linked IDE sessions copy their conversation history to the incoming account and continue there. Standalone sessions must exit first." },
     ].map(({ name, preference, detail }) => preference && <div key={name} className="mt-3 border-t border-gray-200 pt-3 dark:border-gray-700">
       <label className="flex items-center gap-2 text-sm font-medium">
         <input type="checkbox" checked={preference.enabled} disabled={preference.checking} onChange={(event) => preference.onChange(event.target.checked)} />

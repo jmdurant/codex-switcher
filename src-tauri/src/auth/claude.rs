@@ -690,35 +690,40 @@ fn agent_switch_at(paths: &ClaudePaths, store: &mut Store, account_id: &str, exp
     })
 }
 
-pub fn auto_switch() -> Result<super::ProviderSwitchOutcome> {
+pub(crate) enum AutoSwitchPlan {
+    Waiting(String),
+    Ready { source: String, target: String, reporter: Option<String> },
+}
+
+pub(crate) fn auto_switch_plan() -> Result<AutoSwitchPlan> {
     let paths = ClaudePaths::current()?;
     let _guard = paths.lock()?;
     if let Some(warning) = override_warning(&paths)? {
-        return Ok(super::ProviderSwitchOutcome::Waiting(warning));
+        return Ok(AutoSwitchPlan::Waiting(warning));
     }
     if !super::claude_usage::enabled(&paths)? {
-        return Ok(super::ProviderSwitchOutcome::Waiting("Enable Claude usage tracking to use auto-switch.".into()));
+        return Ok(AutoSwitchPlan::Waiting("Enable Claude usage tracking to use auto-switch.".into()));
     }
-    auto_switch_at(&paths, ensure_stopped)
+    select_auto_switch(&paths)
 }
 
-fn auto_switch_at(paths: &ClaudePaths, ensure_idle: impl FnOnce() -> Result<()>) -> Result<super::ProviderSwitchOutcome> {
+fn select_auto_switch(paths: &ClaudePaths) -> Result<AutoSwitchPlan> {
     use super::claude_usage;
 
-    let mut store = load_store(paths)?;
+    let store = load_store(paths)?;
     let live = read_login(paths)?.1;
     if live.validate().is_err() {
-        return Ok(super::ProviderSwitchOutcome::Waiting("Capture the current Claude login before auto-switching.".into()));
+        return Ok(AutoSwitchPlan::Waiting("Capture the current Claude login before auto-switching.".into()));
     }
     let current = store.accounts.iter().find(|account| {
         store.selected.as_deref() == Some(&account.id) && account.login.identity() == live.identity()
     });
-    let Some(current_identity) = current.and_then(|account| account.login.identity()) else {
-        return Ok(super::ProviderSwitchOutcome::Waiting("Capture the current Claude login before auto-switching.".into()));
+    let Some((source, current_identity)) = current.and_then(|account| Some((account.id.clone(), account.login.identity()?))) else {
+        return Ok(AutoSwitchPlan::Waiting("Capture the current Claude login before auto-switching.".into()));
     };
-    if !claude_usage::read_usage(paths, Some(&current_identity))?.is_some_and(|usage| usage.exhausted()) {
-        return Ok(super::ProviderSwitchOutcome::Waiting("Waiting for Claude to report an exhausted quota window.".into()));
-    }
+    let Some(exhausted) = claude_usage::read_usage(paths, Some(&current_identity))?.filter(|u| u.exhausted()) else {
+        return Ok(AutoSwitchPlan::Waiting("Waiting for Claude to report an exhausted quota window.".into()));
+    };
     let mut best = None;
     let now = Utc::now().timestamp_millis();
     for account in &store.accounts {
@@ -735,12 +740,20 @@ fn auto_switch_at(paths: &ClaudePaths, ensure_idle: impl FnOnce() -> Result<()>)
         }
     }
     let Some((target, _)) = best else {
-        return Ok(super::ProviderSwitchOutcome::Waiting("No other Claude account has recent headroom in both quota windows.".into()));
+        return Ok(AutoSwitchPlan::Waiting("No other Claude account has recent headroom in both quota windows.".into()));
     };
-    ensure_idle()?;
-    recover(paths, &store)?;
-    switch_with(paths, &mut store, &target, Some(&current_identity), save_store)?;
-    Ok(super::ProviderSwitchOutcome::Switched("Switched Claude accounts. Start Claude Code to use the selected login.".into()))
+    Ok(AutoSwitchPlan::Ready { source, target, reporter: exhausted.reporter })
+}
+
+pub(crate) fn activate_auto_target(source: &str, target: &str) -> Result<()> {
+    agent_switch(target, source, || {
+        let paths = ClaudePaths::current()?;
+        let identity = read_login(&paths)?.1.identity();
+        anyhow::ensure!(super::claude_usage::enabled(&paths)?
+            && super::claude_usage::read_usage(&paths, identity.as_deref())?.is_some_and(|u| u.exhausted()),
+            "Claude quota changed during capture. Checking again on the next poll.");
+        Ok(())
+    })
 }
 
 fn switch_with(
@@ -1092,7 +1105,7 @@ mod tests {
     }
 
     #[test]
-    fn automatic_claude_switch_waits_for_headroom_and_an_idle_cli() {
+    fn automatic_claude_switch_selects_fresh_headroom_without_changing_accounts() {
         let (_dir, paths, _) = fixture();
         let now = Utc::now().timestamp();
         let write_usage = |id, observed, used| {
@@ -1105,13 +1118,10 @@ mod tests {
         };
         write_usage("a:org", now, 100);
         write_usage("b:org", now - 301, 20);
-        assert!(auto_switch_at(&paths, || panic!("stale alternative was selected")).is_ok());
-        assert_eq!(load_store(&paths).unwrap().selected.as_deref(), Some("a"));
+        assert!(matches!(select_auto_switch(&paths).unwrap(), AutoSwitchPlan::Waiting(_)));
         write_usage("b:org", now, 20);
-        assert!(auto_switch_at(&paths, || anyhow::bail!("Claude is still running")).is_err());
+        assert!(matches!(select_auto_switch(&paths).unwrap(), AutoSwitchPlan::Ready { source, target, .. } if source == "a" && target == "b"));
         assert_eq!(load_store(&paths).unwrap().selected.as_deref(), Some("a"));
-        auto_switch_at(&paths, || Ok(())).unwrap();
-        assert_eq!(load_store(&paths).unwrap().selected.as_deref(), Some("b"));
     }
 
     #[test]

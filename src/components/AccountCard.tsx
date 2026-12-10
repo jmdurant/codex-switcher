@@ -12,6 +12,7 @@ const USAGE_STATS_OPEN_STORAGE_KEY_PREFIX = "usage-stats-open:";
 
 interface AccountCardProps {
   account: AccountWithUsage;
+  onCompare?: () => void;
   statsRefreshVersion?: number;
   onSwitch: (force?: boolean) => void;
   onWarmup: () => Promise<void>;
@@ -100,6 +101,7 @@ function BlurredText({ children, blur }: { children: React.ReactNode; blur: bool
 
 export function AccountCard({
   account,
+  onCompare,
   statsRefreshVersion = 0,
   onSwitch,
   onWarmup,
@@ -391,6 +393,10 @@ export function AccountCard({
         </div>
       </div>
 
+      {onCompare && <button type="button" aria-haspopup="dialog" onClick={onCompare}
+        className="mb-3 rounded-lg border border-gray-300 px-3 py-1.5 text-sm font-medium text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:text-gray-200 dark:hover:bg-gray-800">
+        Compare options
+      </button>}
       {/* Usage */}
       <div className="mb-3">
         <UsageBar usage={account.usage} loading={isRefreshing || account.usageLoading} />

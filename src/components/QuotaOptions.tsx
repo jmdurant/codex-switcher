@@ -7,6 +7,7 @@ import { formatResetCreditDateTime, getAvailableResetCredits } from "../lib/rese
 interface Props {
   accounts: AccountWithUsage[];
   maskedAccountIds: Set<string>;
+  onClose: () => void;
   busy: boolean;
   autoEnabled: boolean;
   autoPolicy: AutoQuotaPolicy;
@@ -16,8 +17,8 @@ interface Props {
 const buttonClass = "rounded-lg border border-gray-300 px-3 py-2 text-sm disabled:opacity-50 dark:border-gray-600";
 const date = (value: number) => new Date(value).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 
-export function QuotaOptions({ accounts, maskedAccountIds, busy, onSwitch, autoEnabled, autoPolicy, autoStatus }: Props) {
-  const [open, setOpen] = useState(false);
+export function QuotaOptions({ accounts, maskedAccountIds, busy, onSwitch, onClose, autoEnabled, autoPolicy, autoStatus }: Props) {
+  const dialog = useRef<HTMLDialogElement>(null);
   const [loading, setLoading] = useState(false);
   const [snapshot, setSnapshot] = useState<AccountWithUsage[]>([]);
   const [resets, setResets] = useState<Record<string, AccountResetCredits | null>>({});
@@ -29,22 +30,6 @@ export function QuotaOptions({ accounts, maskedAccountIds, busy, onSwitch, autoE
   const generation = useRef(0);
   const refreshLock = useRef(false);
   const revision = accounts.map(a => `${a.id}:${a.is_active}`).join(",");
-  useEffect(() => {
-    generation.current += 1;
-    refreshLock.current = false;
-    setSnapshot([]);
-    setResets({});
-    setCheckedAt(0);
-    setLoading(false);
-    setReviewId(null);
-    return () => { generation.current += 1; };
-  }, [revision]);
-  useEffect(() => {
-    if (!open) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 15000);
-    return () => window.clearInterval(timer);
-  }, [open]);
-
   const refresh = async () => {
     if (refreshLock.current) return;
     refreshLock.current = true;
@@ -82,6 +67,26 @@ export function QuotaOptions({ accounts, maskedAccountIds, busy, onSwitch, autoE
       }
     }
   };
+  useEffect(() => {
+    const element = dialog.current;
+    const trigger = document.activeElement;
+    element?.showModal();
+    const timer = window.setInterval(() => setNow(Date.now()), 15000);
+    return () => {
+      window.clearInterval(timer);
+      element?.close();
+      if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus();
+    };
+  }, []);
+
+  useEffect(() => {
+    setSnapshot([]);
+    setCheckedAt(0);
+    setReviewId(null);
+    void refresh();
+    return () => { generation.current++; refreshLock.current = false; };
+  }, [revision]);
+
   const choose = async (id: string) => {
     if (switching || busy || loading) return;
     setSwitching(true);
@@ -107,21 +112,20 @@ export function QuotaOptions({ accounts, maskedAccountIds, busy, onSwitch, autoE
   const options = rankQuotaOptions(snapshot, now);
   const suggested = options.find(o => !o.account.is_active && o.available && !o.low);
   const name = (account: AccountWithUsage) => maskedAccountIds.has(account.id) ? "Masked account" : account.name;
-  if (!accounts.length) return null;
-  return <section className="mb-5 rounded-xl border border-gray-200 bg-white p-4 text-gray-900 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100">
-    <div className="flex flex-wrap items-center justify-between gap-3">
-      <div><h2 className="font-semibold">Quota options</h2>
-        <p className="text-sm text-gray-500 dark:text-gray-400">{currentOption?.low ? "Your active account is running low. Compare accounts or review a banked reset." : "Compare remaining quota, upcoming resets, and banked resets. Manage automation in Settings → Quota & switching."}</p>
-      </div>
-      <button className={buttonClass} aria-expanded={open} aria-controls="quota-options-content" onClick={() => {
-        setOpen(!open);
-        if (!open) void refresh();
-      }}>{open ? "Hide options" : "Compare options"}</button>
+  return <dialog ref={dialog} aria-labelledby="quota-options-title" onCancel={event => { event.preventDefault(); onClose(); }}
+    onClick={event => { if (event.target === event.currentTarget) {
+      const rect = event.currentTarget.getBoundingClientRect();
+      if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) onClose();
+    } }}
+    className="m-auto max-h-[85vh] w-[min(44rem,calc(100%-2rem))] overflow-y-auto rounded-xl border border-gray-200 bg-white p-5 text-gray-900 shadow-xl backdrop:bg-black/40 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100">
+    <div className="flex items-center justify-between gap-3">
+      <h2 id="quota-options-title" className="text-lg font-semibold">Compare quota options</h2>
+      <button type="button" className={buttonClass} onClick={onClose}>Close</button>
     </div>
     <p role="status" className="mt-3 text-xs text-gray-500 dark:text-gray-400">
       {autoEnabled ? `Auto-switch on · ${autoPolicy.useExpiringFiveHourQuota ? `5-hour priority (${autoPolicy.leadMinutes} min) · ` : ""}${autoStatus}` : "Auto-switch off · Configure in Settings → Quota & switching."}
     </p>
-    {open && <div id="quota-options-content" className="mt-4 space-y-3">
+    <div id="quota-options-content" className="mt-4 space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
         <p>{loading ? "Checking usage and banked resets…" : checkedAt ? `Checked ${date(checkedAt)}${stale ? " — refresh needed" : ""}` : "Refresh to compare current availability."}</p>
         <button className={buttonClass} disabled={loading || busy || switching} onClick={() => void refresh()}>Refresh options</button>
@@ -161,6 +165,6 @@ export function QuotaOptions({ accounts, maskedAccountIds, busy, onSwitch, autoE
           </div>
         </article>;
       })}
-    </div>}
-  </section>;
+    </div>
+  </dialog>;
 }
