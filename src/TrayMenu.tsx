@@ -1,3 +1,5 @@
+import { claudeWindowRemaining } from "./lib/claudeQuota";
+import { subscribeToTauriEvents } from "./lib/tauriEvents";
 import React, { useCallback, useEffect, useState } from "react";
 import type {
   AccountInfo,
@@ -30,11 +32,14 @@ const SWITCH_ACCOUNT_BLOCKED_EVENT = "switch-account-blocked";
 const CODEX_RUNNING_PREFIX = "Cannot switch accounts while";
 const HIDDEN_MODELS_STORAGE_KEY = "antigravity-hidden-model-ids";
 
-function claudeQuota(usage?: ClaudeUsage | null): string {
+function claudeQuota(usage?: ClaudeUsage | null, inactive = false): string {
   if (!usage) return "";
   const now = Date.now() / 1000;
   const windows = ([["5h", usage.five_hour], ["Week", usage.seven_day]] as const)
-    .flatMap(([period, window]) => window && window.resets_at > now ? [`${period}:${Math.round(100 - window.used_percent)}%`] : []);
+    .flatMap(([period, window]) => {
+      const quota = claudeWindowRemaining(window, inactive && period === "5h", now);
+      return quota ? [`${period}:${Math.round(quota.remaining)}%${quota.estimated ? " (estimated)" : ""}`] : [];
+    });
   return windows.join(" ") + (windows.length && now - usage.observed_at > 300 ? " (last reported)" : "");
 }
 
@@ -331,43 +336,27 @@ function TrayMenu() {
   }, [autoWarmupAllEnabled]);
 
   // Reload when the tray is reopened or accounts change elsewhere.
-  useEffect(() => {
-    if (!isTauriRuntime()) return;
-    let unlistenRefresh: (() => void) | undefined;
-    let unlistenChanged: (() => void) | undefined;
-    let unlistenTheme: (() => void) | undefined;
-    let unlistenAutoWarmup: (() => void) | undefined;
-
-    void (async () => {
-      const { listen } = await import("@tauri-apps/api/event");
-      unlistenRefresh = await listen(TRAY_REFRESH_EVENT, () => {
-        syncThemeFromStorage();
-        setAutoWarmupAllEnabled(readAutoWarmupAllEnabled());
-        void load();
-      });
-      unlistenChanged = await listen(ACCOUNTS_CHANGED_EVENT, () => void load());
-      unlistenTheme = await listen<ThemeMode>(THEME_CHANGED_EVENT, ({ payload }) => {
-        if (payload === "light" || payload === "dark") {
-          applyTheme(payload);
+  useEffect(() => subscribeToTauriEvents(subscribe => {
+    subscribe(TRAY_REFRESH_EVENT, () => {
+      syncThemeFromStorage();
+      setAutoWarmupAllEnabled(readAutoWarmupAllEnabled());
+      void load();
+    });
+    subscribe(ACCOUNTS_CHANGED_EVENT, () => void load());
+    subscribe<ThemeMode>(THEME_CHANGED_EVENT, ({ payload }) => {
+      if (payload === "light" || payload === "dark") {
+        applyTheme(payload);
+      }
+    });
+    subscribe<boolean>(
+      AUTO_WARMUP_ALL_CHANGED_EVENT,
+      ({ payload }) => {
+        if (typeof payload === "boolean") {
+          setAutoWarmupAllEnabled(payload);
         }
-      });
-      unlistenAutoWarmup = await listen<boolean>(
-        AUTO_WARMUP_ALL_CHANGED_EVENT,
-        ({ payload }) => {
-          if (typeof payload === "boolean") {
-            setAutoWarmupAllEnabled(payload);
-          }
-        }
-      );
-    })();
-
-    return () => {
-      unlistenRefresh?.();
-      unlistenChanged?.();
-      unlistenTheme?.();
-      unlistenAutoWarmup?.();
-    };
-  }, [load]);
+      }
+    );
+  }), [load]);
 
   const handleSwitch = useCallback(async (account: AccountInfo) => {
     if (account.is_active) {
@@ -601,7 +590,7 @@ function TrayMenu() {
           {claudeState.current_email && !claudeState.accounts.some(account => account.matches_login) &&
             <ProviderRow name={claudeState.current_email} quota={claudeQuota(claudeState.usage)} active />}
           {claudeState.accounts.map(account => <ProviderRow key={account.id}
-            name={account.name + (account.needs_login ? " · sign in again" : "")} quota={claudeQuota(account.usage)}
+            name={account.name + (account.needs_login ? " · sign in again" : "")} quota={claudeQuota(account.usage, !account.matches_login)}
             active={account.matches_login} onSelect={account.matches_login || account.needs_login ? undefined : () => void selectProvider("claude", account.id)} />)}
         </section>}
         {antigravityUsage && (

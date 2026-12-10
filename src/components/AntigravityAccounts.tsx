@@ -494,10 +494,7 @@ export function AntigravityAccounts({ autoEnabled, onAutoStatus }: {
         <div className="mb-3 flex items-start justify-between gap-3">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
-              <span className="flex h-2 w-2">
-                <span className="absolute inline-flex h-2 w-2 animate-ping rounded-full bg-green-400 opacity-75" />
-                <span className="relative inline-flex h-2 w-2 rounded-full bg-green-500" />
-              </span>
+              <span className="inline-flex h-2 w-2 rounded-full bg-green-500" />
               <div className="truncate text-sm font-semibold text-gray-900 dark:text-gray-100">
                 Antigravity desktop
               </div>

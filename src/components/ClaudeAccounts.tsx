@@ -1,3 +1,4 @@
+import { claudeWindowRemaining } from "../lib/claudeQuota";
 import { ProviderSwitchDialog } from "./ProviderSwitchDialog";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ClaudeState, ClaudeUsage } from "../types";
@@ -8,20 +9,21 @@ import { useProviderTrayAction } from "../hooks/useProviderTrayAction";
 
 function message(error: unknown): string { return error instanceof Error ? error.message : String(error); }
 
-export function ClaudeUsageView({ usage }: { usage: ClaudeUsage }) {
+export function ClaudeUsageView({ usage, inactive = false }: { usage: ClaudeUsage; inactive?: boolean }) {
   const windows = [{ label: "5-hour", value: usage.five_hour }, { label: "Weekly", value: usage.seven_day }];
   return <div className="space-y-2">
     {windows.map(({ label, value }) => {
-      if (!value) return <p key={label} className="flex justify-between text-xs text-gray-500"><span>{label}</span><span>Unavailable</span></p>;
-      const remaining = Math.max(0, Math.min(100, 100 - value.used_percent));
+      const quota = claudeWindowRemaining(value, inactive && label === "5-hour");
+      if (!value || !quota) return <p key={label} className="flex justify-between text-xs text-gray-500"><span>{label}</span><span>Unavailable</span></p>;
+      const { estimated, remaining } = quota;
       return <div key={label}>
         <div className="flex justify-between gap-2 text-xs text-gray-600 dark:text-gray-300">
-          <span>{label}</span><span>{Math.round(remaining)}% left</span>
+          <span>{label}</span><span>{Math.round(remaining)}% left{estimated ? " (estimated)" : ""}</span>
         </div>
         <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-gray-200 dark:bg-gray-800">
           <div className={`h-full rounded-full ${remaining <= 10 ? "bg-red-500" : remaining <= 30 ? "bg-amber-500" : "bg-emerald-500"}`} style={{ width: `${remaining}%` }} />
         </div>
-        <p className="mt-1 text-[11px] text-gray-500">Resets {new Date(value.resets_at * 1000).toLocaleString()}</p>
+        <p className="mt-1 text-[11px] text-gray-500">{estimated ? "Scheduled reset passed" : "Resets"} {new Date(value.resets_at * 1000).toLocaleString()}</p>
       </div>;
     })}
     <p className={`text-[11px] ${usage.stale ? "text-amber-600 dark:text-amber-400" : "text-gray-500"}`}>
@@ -181,7 +183,7 @@ export function ClaudeAccounts({ autoEnabled, onAutoStatus }: {
           {removeControls(account.id)}
         </div>
         <div className="w-full border-t border-gray-100 pt-3 dark:border-gray-800">
-          {account.usage ? <ClaudeUsageView usage={account.usage} /> :
+          {account.usage ? <ClaudeUsageView usage={account.usage} inactive /> :
             <p className="text-xs text-gray-500">No 5-hour or weekly quota report for this login yet.</p>}
         </div>
       </div>)}

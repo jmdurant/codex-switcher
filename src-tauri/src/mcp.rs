@@ -97,7 +97,9 @@ fn database_at(path: &Path) -> Result<Connection> {
         CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS heartbeat (id INTEGER PRIMARY KEY CHECK(id=1), updated INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, name TEXT NOT NULL, args TEXT NOT NULL, created INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'queued', result TEXT);
-        CREATE TABLE IF NOT EXISTS operations (id TEXT PRIMARY KEY, name TEXT NOT NULL, args TEXT NOT NULL, created INTEGER NOT NULL, updated INTEGER NOT NULL, state TEXT NOT NULL, result TEXT, error TEXT);")?;
+        CREATE TABLE IF NOT EXISTS operations (id TEXT PRIMARY KEY, name TEXT NOT NULL, args TEXT NOT NULL, created INTEGER NOT NULL, updated INTEGER NOT NULL, state TEXT NOT NULL, result TEXT, error TEXT);
+        CREATE INDEX IF NOT EXISTS queued_operations ON operations(created) WHERE state='queued';
+        CREATE INDEX IF NOT EXISTS queued_requests ON requests(state) WHERE state='queued' AND result IS NULL;")?;
     Ok(db)
 }
 fn database() -> Result<Connection> {
@@ -528,9 +530,15 @@ fn recover_operations(db: &Connection) -> Result<()> {
 }
 async fn worker(app: tauri::AppHandle) -> Result<()> {
     let mut db = database()?;
+    let mut next_heartbeat = tokio::time::Instant::now();
+    let mut next_cleanup = next_heartbeat;
     loop {
+        let tick = tokio::time::Instant::now();
         let now = Utc::now().timestamp_millis();
-        db.execute("INSERT INTO heartbeat(id,updated) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET updated=excluded.updated",[now])?;
+        if tick >= next_heartbeat {
+            db.execute("INSERT INTO heartbeat(id,updated) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET updated=excluded.updated",[now])?;
+            next_heartbeat = tick + Duration::from_secs(2);
+        }
         let requests = {
             let mut stmt = db.prepare(
                 "SELECT id,name,args FROM requests WHERE state='queued' AND result IS NULL LIMIT 4",
@@ -610,10 +618,13 @@ async fn worker(app: tauri::AppHandle) -> Result<()> {
                 let _ = app.emit("agent-operation-completed", json!({"operation_id":id}));
             });
         }
-        db.execute(
-            "DELETE FROM requests WHERE created<?1 AND result IS NOT NULL",
-            [now - 3600000],
-        )?;
+        if tick >= next_cleanup {
+            db.execute(
+                "DELETE FROM requests WHERE created<?1 AND result IS NOT NULL",
+                [now - 3600000],
+            )?;
+            next_cleanup = tick + Duration::from_secs(60);
+        }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
@@ -694,10 +705,11 @@ fn provider_quota_options(args: QuotaArgs, settings: AgentAccess) -> Result<Valu
                     "email": view.current_email, "captured_account_id": captured_id, "usage": view.usage,
                 }));
             }
-            for account in view.accounts.into_iter().filter(|account| allowed(&account.id)) {
+            for mut account in view.accounts.into_iter().filter(|account| allowed(&account.id)) {
                 if account.matches_login && account.is_selected { active = Some(account.id.clone()); }
                 if requested(&account.id) {
                     let usage = auth::claude::agent_quota(&account.id)?;
+                    account.usage = usage.clone();
                     accounts.push(json!({"account":account,"usage":usage}));
                 }
             }

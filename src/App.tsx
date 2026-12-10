@@ -1,3 +1,4 @@
+import { subscribeToTauriEvents } from "./lib/tauriEvents";
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useAccounts } from "./hooks/useAccounts";
@@ -499,9 +500,23 @@ function App() {
 
   // Check processes on mount and periodically
   useEffect(() => {
-    checkProcesses();
-    const interval = setInterval(checkProcesses, 5000);
-    return () => clearInterval(interval);
+    let pending = false;
+    const pollVisibleWindow = async () => {
+      if (document.hidden || pending) return;
+      pending = true;
+      try {
+        await checkProcesses();
+      } finally {
+        pending = false;
+      }
+    };
+    void pollVisibleWindow();
+    document.addEventListener("visibilitychange", pollVisibleWindow);
+    const interval = setInterval(pollVisibleWindow, 5000);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener("visibilitychange", pollVisibleWindow);
+    };
   }, [checkProcesses]);
 
   // Load masked accounts from storage on mount
@@ -598,11 +613,13 @@ function App() {
   useEffect(() => {
     if (!isTauriRuntime() || isMacOs) return;
 
+    let disposed = false;
     let unlisten: (() => void) | undefined;
 
     const syncMaximizedState = async () => {
       try {
-        setIsWindowMaximized(await appWindow.isMaximized());
+        const maximized = await appWindow.isMaximized();
+        if (!disposed) setIsWindowMaximized(maximized);
       } catch (err) {
         console.error("Failed to read window state:", err);
       }
@@ -615,13 +632,15 @@ function App() {
         void syncMaximizedState();
       })
       .then((fn) => {
-        unlisten = fn;
+        if (disposed) fn();
+        else unlisten = fn;
       })
       .catch((err) => {
         console.error("Failed to watch window resize:", err);
       });
 
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, []);
@@ -808,74 +827,60 @@ function App() {
     onError: (message) => showWarmupToast(`Auto-selection failed: ${message}`, true),
   });
 
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    let unlistenAutoWarmup: (() => void) | undefined;
-    let unlistenCloseBehavior: (() => void) | undefined;
+  useEffect(() => subscribeToTauriEvents(subscribe => {
+    subscribe<SwitchAccountBlockedPayload>(
+      SWITCH_ACCOUNT_BLOCKED_EVENT,
+      async (event) => {
+        const latestProcessInfo = await checkProcesses();
+        const accountId = event.payload?.accountId;
 
-    void (async () => {
-      if (!isTauriRuntime()) return;
-      const { listen } = await import("@tauri-apps/api/event");
-      unlisten = await listen<SwitchAccountBlockedPayload>(
-        SWITCH_ACCOUNT_BLOCKED_EVENT,
-        async (event) => {
-          const latestProcessInfo = await checkProcesses();
-          const accountId = event.payload?.accountId;
-
-          if (accountId && latestProcessInfo && !latestProcessInfo.can_switch) {
-            setPendingTraySwitchAccountId(accountId);
-            setForceCloseConfirmOpen(true);
-            return;
-          }
-
-          if (accountId && latestProcessInfo?.can_switch) {
-            try {
-              setSwitchingId(accountId);
-              const outcome = await switchAccount(accountId, false);
-              setPendingTraySwitchAccountId(null);
-              showWarmupToast(outcome.warning ?? "Account activated and verified from tray.");
-            } catch (err) {
-              console.error("Failed to retry tray account switch:", err);
-              showWarmupToast(`Switch failed: ${formatWarmupError(err)}`, true);
-            } finally {
-              setSwitchingId(null);
-            }
-            return;
-          }
-
-          showWarmupToast(
-            event.payload?.error || "Account switch was blocked.",
-            true
-          );
+        if (accountId && latestProcessInfo && !latestProcessInfo.can_switch) {
+          setPendingTraySwitchAccountId(accountId);
+          setForceCloseConfirmOpen(true);
+          return;
         }
-      );
-      unlistenAutoWarmup = await listen<boolean>(
-        AUTO_WARMUP_ALL_CHANGED_EVENT,
-        ({ payload }) => {
-          if (typeof payload === "boolean") {
-            setAutoWarmupAllEnabled(payload);
-          }
-        }
-      );
-      unlistenCloseBehavior = await listen<CloseBehaviorRequestedPayload>(
-        CLOSE_BEHAVIOR_REQUESTED_EVENT,
-        ({ payload }) => {
-          const requestId = payload?.requestId;
-          if (typeof requestId === "number") {
-            void invokeBackend("ack_close_behavior_prompt", { requestId });
-          }
-          setCloseBehaviorDontAskAgain(false);
-          setCloseBehaviorPromptOpen(true);
-        }
-      );
-    })();
 
-    return () => {
-      unlisten?.();
-      unlistenAutoWarmup?.();
-      unlistenCloseBehavior?.();
-    };
-  }, [checkProcesses, formatWarmupError, setForceCloseConfirmOpen, showWarmupToast, switchAccount]);
+        if (accountId && latestProcessInfo?.can_switch) {
+          try {
+            setSwitchingId(accountId);
+            const outcome = await switchAccount(accountId, false);
+            setPendingTraySwitchAccountId(null);
+            showWarmupToast(outcome.warning ?? "Account activated and verified from tray.");
+          } catch (err) {
+            console.error("Failed to retry tray account switch:", err);
+            showWarmupToast(`Switch failed: ${formatWarmupError(err)}`, true);
+          } finally {
+            setSwitchingId(null);
+          }
+          return;
+        }
+
+        showWarmupToast(
+          event.payload?.error || "Account switch was blocked.",
+          true
+        );
+      }
+    );
+    subscribe<boolean>(
+      AUTO_WARMUP_ALL_CHANGED_EVENT,
+      ({ payload }) => {
+        if (typeof payload === "boolean") {
+          setAutoWarmupAllEnabled(payload);
+        }
+      }
+    );
+    subscribe<CloseBehaviorRequestedPayload>(
+      CLOSE_BEHAVIOR_REQUESTED_EVENT,
+      ({ payload }) => {
+        const requestId = payload?.requestId;
+        if (typeof requestId === "number") {
+          void invokeBackend("ack_close_behavior_prompt", { requestId });
+        }
+        setCloseBehaviorDontAskAgain(false);
+        setCloseBehaviorPromptOpen(true);
+      }
+    );
+  }), [checkProcesses, formatWarmupError, setForceCloseConfirmOpen, showWarmupToast, switchAccount]);
 
   const handleCloseBehaviorChoice = useCallback(
     async (mode: DockDisplayMode) => {

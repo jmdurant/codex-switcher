@@ -236,17 +236,12 @@ export function AccountCard({
     }
 
     try {
-      const stats = await invokeBackend<AccountUsageStatsInfo>("get_account_usage_stats", {
+      const credits = await invokeBackend<AccountResetCredits>("get_account_reset_credits", {
         accountId: account.id,
       });
       if (requestId !== resetRequestSeq.current) return;
-      if (stats.account_id !== account.id) return;
-      if (stats.reset_credits !== null) {
-        setResetCredits(stats.reset_credits);
-        setResetCreditsStale(false);
-      } else {
-        setResetCreditsStale(true);
-      }
+      setResetCredits(credits);
+      setResetCreditsStale(false);
     } catch {
       if (requestId !== resetRequestSeq.current) return;
       setResetCreditsStale(true);
@@ -308,10 +303,7 @@ export function AccountCard({
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 mb-1">
             {account.is_active && (
-              <span className="flex h-2 w-2">
-                <span className="animate-ping absolute inline-flex h-2 w-2 rounded-full bg-green-400 opacity-75"></span>
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-green-500"></span>
-              </span>
+              <span className="inline-flex h-2 w-2 rounded-full bg-green-500" />
             )}
             {isEditing ? (
               <input

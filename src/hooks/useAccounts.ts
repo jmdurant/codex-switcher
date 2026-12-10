@@ -1,3 +1,4 @@
+import { subscribeToTauriEvents } from "../lib/tauriEvents";
 import { useState, useEffect, useCallback, useRef } from "react";
 import type {
   AccountInfo,
@@ -476,19 +477,11 @@ export function useAccounts(usageRefreshIntervalMs?: number) {
     return () => clearInterval(interval);
   }, [loadAccounts, refreshUsage, usageRefreshIntervalMs]);
 
-  useEffect(() => {
-    let unlisten: (() => void) | undefined;
-
-    void (async () => {
-      if (!("__TAURI_INTERNALS__" in window)) return;
-      const { listen } = await import("@tauri-apps/api/event");
-      unlisten = await listen("accounts-changed", () => {
-        void loadAccounts(true);
-      });
-    })();
-
-    return () => unlisten?.();
-  }, [loadAccounts]);
+  useEffect(() => subscribeToTauriEvents(subscribe => {
+    subscribe("accounts-changed", () => {
+      void loadAccounts(true);
+    });
+  }), [loadAccounts]);
 
   return {
     accounts,

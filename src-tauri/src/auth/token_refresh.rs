@@ -39,14 +39,16 @@ impl std::fmt::Display for InvalidRefreshToken {
 
 impl std::error::Error for InvalidRefreshToken {}
 
-fn is_invalid_refresh_response(body: &str) -> bool {
+fn terminal_refresh_code(body: &str) -> Option<&'static str> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
-        return false;
+        return None;
     };
-    matches!(
-        value.pointer("/error/code").and_then(|v| v.as_str()),
-        Some("refresh_token_invalidated" | "refresh_token_reused" | "refresh_token_expired")
-    )
+    match value.pointer("/error/code")?.as_str()? {
+        "refresh_token_invalidated" => Some("refresh_token_invalidated"),
+        "refresh_token_reused" => Some("refresh_token_reused"),
+        "refresh_token_expired" => Some("refresh_token_expired"),
+        _ => None,
+    }
 }
 
 fn has_new_access_token(previous: &StoredAccount, current: &StoredAccount) -> bool {
@@ -414,7 +416,8 @@ async fn refresh_tokens_with_refresh_token(refresh_token: &str) -> Result<Refres
     if !response.status().is_success() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
-        if is_invalid_refresh_response(&body) {
+        if let Some(code) = terminal_refresh_code(&body) {
+            eprintln!("[Auth] Saved session refresh rejected: {code}");
             return Err(InvalidRefreshToken.into());
         }
         anyhow::bail!("Token refresh failed: {status} - {body}");
@@ -442,9 +445,9 @@ mod tests {
             "refresh_token_reused",
             "refresh_token_expired",
         ] {
-            assert!(super::is_invalid_refresh_response(&format!(
+            assert_eq!(super::terminal_refresh_code(&format!(
                 r#"{{"error":{{"code":"{code}"}}}}"#
-            )));
+            )), Some(code));
         }
         for body in [
             "timeout",
@@ -452,7 +455,7 @@ mod tests {
             r#"{"error":{"code":"server_error"}}"#,
             r#"{"error":{"message":"Unauthorized"}}"#,
         ] {
-            assert!(!super::is_invalid_refresh_response(body));
+            assert_eq!(super::terminal_refresh_code(body), None);
         }
     }
 

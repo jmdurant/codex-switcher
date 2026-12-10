@@ -35,6 +35,10 @@ pub struct ClaudeUsage {
 
 #[derive(Serialize, Deserialize)]
 struct UsageRecord {
+    // A weekly-only report replaces the current observation, but the previous
+    // five-hour window is still useful for displaying an inactive account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_five_hour: Option<ClaudeWindow>,
     identity: String,
     usage: ClaudeUsage,
 }
@@ -238,9 +242,15 @@ fn collect(data: &Path, metadata: &Path, input: &Value, now: i64) -> Result<()> 
     if usage.five_hour.is_none() && usage.seven_day.is_none() {
         return Ok(());
     }
+    let previous_five_hour = if usage.five_hour.is_none() {
+        read_record(data, &current)?.and_then(|r| r.usage.five_hour.or(r.previous_five_hour))
+    } else {
+        None
+    };
     write_json(
         &usage_path(data, &current),
         &UsageRecord {
+            previous_five_hour,
             identity: current,
             usage,
         },
@@ -251,28 +261,46 @@ pub(crate) fn read_usage(
     paths: &ClaudePaths,
     current: Option<&str>,
 ) -> Result<Option<ClaudeUsage>> {
-    let Some(current) = current else {
-        return Ok(None);
-    };
-    let mut path = usage_path(&paths.data, current);
+    read_usage_for_view(paths, current, false)
+}
+
+pub(super) fn read_usage_for_view(
+    paths: &ClaudePaths,
+    current: Option<&str>,
+    inactive: bool,
+) -> Result<Option<ClaudeUsage>> {
+    let Some(identity) = current else { return Ok(None) };
+    Ok(read_record(&paths.data, identity)?
+        .and_then(|record| record.for_view(Utc::now().timestamp(), inactive)))
+}
+
+fn read_record(data: &Path, identity: &str) -> Result<Option<UsageRecord>> {
+    let mut path = usage_path(data, identity);
     if !path.try_exists()? {
-        path = paths.data.join("usage.json");
+        path = data.join("usage.json");
         if !path.try_exists()? {
             return Ok(None);
         }
     }
-    let mut record: UsageRecord = serde_json::from_value(read_json(&path)?)?;
-    if record.identity != current {
-        return Ok(None);
+    let record: UsageRecord = serde_json::from_value(read_json(&path)?)?;
+    Ok((record.identity == identity).then_some(record))
+}
+
+impl UsageRecord {
+    fn for_view(self, now: i64, inactive: bool) -> Option<ClaudeUsage> {
+        let mut usage = self.usage;
+        usage.stale = now.saturating_sub(usage.observed_at) > 300;
+        if inactive {
+            if usage.five_hour.is_none() {
+                usage.five_hour = self.previous_five_hour;
+                usage.stale |= usage.five_hour.is_some();
+            }
+        } else {
+            usage.five_hour = usage.five_hour.filter(|w| w.resets_at > now);
+        }
+        usage.seven_day = usage.seven_day.filter(|w| w.resets_at > now);
+        (usage.five_hour.is_some() || usage.seven_day.is_some()).then_some(usage)
     }
-    let now = Utc::now().timestamp();
-    record.usage.stale = now.saturating_sub(record.usage.observed_at) > 300;
-    record.usage.five_hour = record.usage.five_hour.filter(|w| w.resets_at > now);
-    record.usage.seven_day = record.usage.seven_day.filter(|w| w.resets_at > now);
-    if record.usage.five_hour.is_none() && record.usage.seven_day.is_none() {
-        return Ok(None);
-    }
-    Ok(Some(record.usage))
 }
 
 impl ClaudeUsage {
@@ -438,6 +466,26 @@ mod tests {
         collect(dir.path(), &metadata, &next_session, 101).unwrap();
         assert!(usage_path(dir.path(), "b:org").exists());
         assert_eq!(first, fs::read_to_string(first_path).unwrap());
+    }
+
+    #[test]
+    fn partial_report_keeps_last_five_hour_window_for_inactive_display_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let metadata = data.join("metadata.json");
+        write_json(&metadata, &json!({"oauthAccount":{"accountUuid":"a","organizationUuid":"org"}})).unwrap();
+        let initial = json!({"session_id":"s","rate_limits":{"five_hour":{"used_percentage":35,"resets_at":200}}});
+        let weekly = json!({"session_id":"s","rate_limits":{"seven_day":{"used_percentage":15,"resets_at":300}}});
+        collect(data, &metadata, &initial, 100).unwrap();
+        collect(data, &metadata, &weekly, 150).unwrap();
+        collect(data, &metadata, &weekly, 170).unwrap();
+        let view = |now, inactive| read_record(data, "a:org").unwrap().unwrap().for_view(now, inactive);
+        assert!(view(180, false).unwrap().five_hour.is_none());
+        assert_eq!(view(180, true).unwrap().five_hour.unwrap().used_percent, 35.0);
+        assert!(view(301, false).is_none());
+        let inactive = view(301, true).unwrap();
+        assert_eq!(inactive.five_hour.unwrap().resets_at, 200);
+        assert!(inactive.seven_day.is_none());
     }
 
     #[test]

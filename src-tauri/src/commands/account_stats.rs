@@ -220,7 +220,7 @@ async fn fetch_profile_usage(account: &StoredAccount) -> anyhow::Result<AccountU
 
 async fn send_profile_usage_request(account: &StoredAccount) -> anyhow::Result<reqwest::Response> {
     let (access_token, chatgpt_account_id) = extract_chatgpt_auth(account)?;
-    let client = reqwest::Client::new();
+    let client = &crate::api::HTTP_CLIENT;
 
     Ok(client
         .get(CHATGPT_PROFILE_USAGE_URL)
@@ -260,7 +260,7 @@ async fn parse_profile_usage_response(
 
 async fn fetch_reset_credits(account: &StoredAccount) -> anyhow::Result<AccountResetCredits> {
     let (access_token, chatgpt_account_id) = extract_chatgpt_auth(account)?;
-    let client = reqwest::Client::new();
+    let client = &crate::api::HTTP_CLIENT;
     let response = client
         .get(CHATGPT_RESET_CREDITS_URL)
         .timeout(std::time::Duration::from_secs(20))
@@ -271,6 +271,7 @@ async fn fetch_reset_credits(account: &StoredAccount) -> anyhow::Result<AccountR
         .send()
         .await?;
 
+    response.error_for_status_ref()?;
     let status = response.status();
     if !status.is_success() {
         anyhow::bail!("Reset credits request failed: {status}");
@@ -284,7 +285,19 @@ async fn fetch_reset_credits(account: &StoredAccount) -> anyhow::Result<AccountR
 pub async fn get_reset_credits(account_id: &str) -> anyhow::Result<AccountResetCredits> {
     let account = crate::auth::get_account(account_id)?.ok_or_else(|| anyhow::anyhow!("Account not found"))?;
     let account = ensure_chatgpt_tokens_fresh(&account, TokenUse::ApiRequest).await?;
-    fetch_reset_credits(&account).await
+    match fetch_reset_credits(&account).await {
+        Err(error) if error.downcast_ref::<reqwest::Error>().and_then(reqwest::Error::status)
+            == Some(StatusCode::UNAUTHORIZED) => {
+            let refreshed = refresh_chatgpt_tokens(&account).await?;
+            fetch_reset_credits(&refreshed).await
+        }
+        result => result,
+    }
+}
+
+#[tauri::command]
+pub async fn get_account_reset_credits(account_id: String) -> Result<AccountResetCredits, String> {
+    get_reset_credits(&account_id).await.map_err(|error| error.to_string())
 }
 
 /// Manual redemption is authorized by the GUI confirmation, independently of

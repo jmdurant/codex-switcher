@@ -15,7 +15,7 @@ use tauri::{
 use crate::{
     api::usage::get_account_usage,
     auth::{
-        get_account, get_accounts_file, load_accounts, load_app_settings,
+        get_active_account, get_accounts_file, load_accounts, load_app_settings,
     },
     commands::{
         is_codex_running_switch_block, restore_main_window, switch_account_by_id,
@@ -246,6 +246,10 @@ fn tray_popup_position(
 // ============================================================================
 
 fn build_menu<R: Runtime>(app: &AppHandle<R>, store: &AccountsStore) -> tauri::Result<Menu<R>> {
+    if let Ok(mut cache) = TRAY_USAGE.lock() {
+        let ids: std::collections::HashSet<_> = store.accounts.iter().map(|a| a.id.as_str()).collect();
+        cache.retain(|id, _| ids.contains(id.as_str()));
+    }
     let menu = Menu::new(app)?;
 
     menu.append(&MenuItemBuilder::with_id("codex:manage", "Codex").build(app)?)?;
@@ -650,12 +654,7 @@ fn modified_at(path: &std::path::Path) -> Option<std::time::SystemTime> {
 /// main window's webview poller is hidden or suspended by the OS.
 fn poll_active_account_usage<R: Runtime>(app: AppHandle<R>) {
     std::thread::spawn(move || loop {
-        let account = load_accounts()
-            .ok()
-            .and_then(|store| store.active_account_id)
-            .and_then(|id| get_account(&id).ok().flatten());
-
-        if let Some(account) = account {
+        if let Ok(Some(account)) = get_active_account() {
             match tauri::async_runtime::block_on(get_account_usage(&account)) {
                 // Keep the last known title on transient fetch errors.
                 Ok(usage) => ingest_usage(&app, vec![usage]),
@@ -716,13 +715,13 @@ fn append_claude_usage<R: Runtime>(app: &AppHandle<R>, menu: &Menu<R>) -> tauri:
     if let Some(view) = state {
         if !view.accounts.iter().any(|account| account.matches_login) {
             if let Some(email) = &view.current_email {
-                let label = claude_account_label(email, view.usage.as_ref());
+                let label = claude_account_label(email, view.usage.as_ref(), false);
                 menu.append(&CheckMenuItemBuilder::with_id("claude:manage:current", menu_label(&label)).checked(true).build(app)?)?;
             }
         }
         for account in &view.accounts {
             let active = account.matches_login;
-            let mut label = claude_account_label(&account.name, account.usage.as_ref());
+            let mut label = claude_account_label(&account.name, account.usage.as_ref(), !active);
             if account.needs_login { label.push_str(" · sign in again"); }
             let id = if active || account.needs_login { format!("claude:manage:{}", account.id) } else { format!("claude:account:{}", account.id) };
             menu.append(&CheckMenuItemBuilder::with_id(id, menu_label(&label)).checked(active).build(app)?)?;
@@ -731,13 +730,16 @@ fn append_claude_usage<R: Runtime>(app: &AppHandle<R>, menu: &Menu<R>) -> tauri:
     Ok(())
 }
 
-fn claude_account_label(name: &str, usage: Option<&crate::auth::claude_usage::ClaudeUsage>) -> String {
+fn claude_account_label(name: &str, usage: Option<&crate::auth::claude_usage::ClaudeUsage>, inactive: bool) -> String {
     let mut label = name.to_owned();
     if let Some(usage) = usage {
         let now = chrono::Utc::now().timestamp();
         for (period, window) in [("5h", &usage.five_hour), ("Week", &usage.seven_day)] {
-            if let Some(window) = window.as_ref().filter(|window| window.resets_at > now) {
+            let Some(window) = window else { continue };
+            if window.resets_at > now {
                 label.push_str(&format!(" · {period}:{:.0}%", 100.0 - window.used_percent));
+            } else if inactive && period == "5h" {
+                label.push_str(" · 5h:100% (estimated)");
             }
         }
         if label != name && now.saturating_sub(usage.observed_at) > 300 { label.push_str(" (last reported)"); }

@@ -16,7 +16,7 @@ use commands::{
     capture_current_antigravity_account, check_antigravity_processes, check_codex_processes,
     complete_close_behavior, complete_ide_resume, complete_login, delete_account,
     delete_antigravity_account, export_accounts_full_encrypted_file, export_accounts_slim_text,
-    get_account_usage_stats, get_active_account_info, get_antigravity_usage, get_app_settings,
+    get_account_reset_credits, get_account_usage_stats, get_active_account_info, get_antigravity_usage, get_app_settings,
     get_dock_display_mode, get_masked_account_ids, get_usage, hide_tray_window,
     import_accounts_full_encrypted_file, import_accounts_slim_text, kill_antigravity_processes,
     kill_codex_processes, list_accounts, list_antigravity_accounts, log_auto_quota_event, open_main_window,
@@ -139,6 +139,7 @@ pub fn run() {
             // Usage
             get_usage,
             log_auto_quota_event,
+            get_account_reset_credits,
             get_account_usage_stats,
             redeem_reset_credit,
             refresh_account_metadata,

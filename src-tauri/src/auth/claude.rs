@@ -448,7 +448,10 @@ pub fn state() -> Result<ClaudeState> {
         .accounts
         .iter()
         .map(|account| ClaudeAccountInfo {
-            usage: super::claude_usage::read_usage(&paths, account.login.identity().as_deref()).ok().flatten(),
+            usage: super::claude_usage::read_usage_for_view(
+                &paths, account.login.identity().as_deref(),
+                current_identity != account.login.identity(),
+            ).ok().flatten(),
             id: account.id.clone(),
             name: account.name.clone(),
             email: account
