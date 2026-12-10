@@ -1,3 +1,4 @@
+import { ProviderAccountSettings } from "./ProviderAccountSettings";
 import { ProviderWarmup } from "./ProviderWarmup";
 import { agyWarmupWindow } from "../lib/providerWarmup";
 import { ProviderSwitchDialog } from "./ProviderSwitchDialog";
@@ -432,36 +433,6 @@ export function AntigravityAccounts({ autoEnabled, onAutoStatus }: {
     <section id="antigravity-accounts" className="mt-10 min-w-0 border-t border-gray-200 pt-8 xl:mt-0 xl:border-t-0 xl:pt-0 dark:border-gray-800">
       <div className="flex flex-col gap-4">
         <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">Antigravity / Gemini</h2>
-        <div className="flex w-full flex-wrap items-stretch gap-1 sm:flex-nowrap">
-          <input
-            value={name}
-            onChange={(event) => setName(event.target.value)}
-            aria-label="agy account name (optional)"
-            placeholder="Account name"
-            className="min-w-20 flex-1 rounded-lg border border-gray-300 bg-white px-2 py-2 text-xs 2xl:px-3 2xl:text-sm text-gray-900 outline-none focus:border-gray-500 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100"
-          />
-          <button
-            onClick={() => void capture(true)}
-            disabled={capturing || auto.checking}
-            className="shrink-0 rounded-lg bg-gray-900 px-2 py-2 text-xs 2xl:px-3 2xl:text-sm font-medium text-white transition-colors hover:bg-gray-800 disabled:opacity-50 dark:bg-gray-100 dark:text-gray-900 dark:hover:bg-gray-200"
-          >
-            {capturing ? "Capturing..." : "Capture agy"}
-          </button>
-          <button
-            onClick={() => void capture(true, true)}
-            disabled={capturing || workingId !== null || auto.checking}
-            className="shrink-0 rounded-lg border border-gray-300 px-2 py-2 text-xs 2xl:px-3 2xl:text-sm font-medium text-gray-700 hover:bg-gray-100 disabled:opacity-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-gray-800"
-          >
-            Add agy account
-          </button>
-          <button
-            onClick={() => void capture(false)}
-            disabled={capturing || auto.checking}
-            className="shrink-0 rounded-lg border border-gray-300 px-2 py-2 text-xs 2xl:px-3 2xl:text-sm font-medium text-gray-700 hover:bg-gray-100 disabled:opacity-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-gray-800"
-          >
-            Capture IDE
-          </button>
-        </div>
       </div>
 
       <div className="mt-4 rounded-xl border border-gray-200 bg-white p-5 shadow-sm dark:border-gray-700 dark:bg-gray-900">
@@ -472,10 +443,43 @@ export function AntigravityAccounts({ autoEnabled, onAutoStatus }: {
               Current CLI login · {currentAgyUsage?.email ?? currentAgyAccount?.email ?? currentAgyAccount?.name ?? "Email unavailable"}
             </p>
           </div>
-          <button onClick={() => setAgyRefresh((count) => count + 1)} disabled={refreshingAgy}
-            className="rounded-md border border-gray-300 px-2.5 py-1 text-xs font-medium text-gray-700 hover:bg-gray-100 disabled:opacity-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-gray-800">
-            {refreshingAgy ? "Refreshing…" : "Refresh"}
-          </button>
+          <ProviderAccountSettings provider="agy" onClose={() => setDeleteCandidate(id => id === currentAgyAccount?.id ? null : id)}>
+            <input
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+              aria-label="agy account name (optional)"
+              placeholder="Account name"
+              className="min-w-20 flex-1 rounded-lg border border-gray-300 bg-white px-2 py-2 text-xs 2xl:px-3 2xl:text-sm text-gray-900 outline-none focus:border-gray-500 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100"
+            />
+            <button
+              onClick={() => void capture(true)}
+              disabled={capturing || auto.checking}
+              className="shrink-0 rounded-lg bg-gray-900 px-2 py-2 text-xs 2xl:px-3 2xl:text-sm font-medium text-white transition-colors hover:bg-gray-800 disabled:opacity-50 dark:bg-gray-100 dark:text-gray-900 dark:hover:bg-gray-200"
+            >
+              {capturing ? "Capturing..." : "Capture agy"}
+            </button>
+            <button
+              onClick={() => void capture(true, true)}
+              disabled={capturing || workingId !== null || auto.checking}
+              className="shrink-0 rounded-lg border border-gray-300 px-2 py-2 text-xs 2xl:px-3 2xl:text-sm font-medium text-gray-700 hover:bg-gray-100 disabled:opacity-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-gray-800"
+            >
+              Add agy account
+            </button>
+            <button
+              onClick={() => void capture(false)}
+              disabled={capturing || auto.checking}
+              className="shrink-0 rounded-lg border border-gray-300 px-2 py-2 text-xs 2xl:px-3 2xl:text-sm font-medium text-gray-700 hover:bg-gray-100 disabled:opacity-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-gray-800"
+            >
+              Capture IDE
+            </button>
+            <button onClick={() => setAgyRefresh((count) => count + 1)} disabled={refreshingAgy}
+              className="rounded-md border border-gray-300 px-2.5 py-1 text-xs font-medium text-gray-700 hover:bg-gray-100 disabled:opacity-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-gray-800">
+              {refreshingAgy ? "Refreshing…" : "Refresh"}
+            </button>
+            {currentAgyAccount && <ProviderWarmup key={currentAgyAccount.id} provider="agy" id={currentAgyAccount.id} disabled={capturing || !!workingId || auto.checking}
+              getWindow={() => agyWarmupWindow(currentAgyUsage?.gemini, agyUsage?.reportedAt ?? 0)} />}
+            {currentAgyAccount && removeControl(currentAgyAccount.id)}
+          </ProviderAccountSettings>
         </div>
         {currentAgyUsage ? <div className="grid gap-3 sm:grid-cols-2">
           <AgyQuota title="Gemini models" group={currentAgyUsage.gemini} />
@@ -483,14 +487,11 @@ export function AntigravityAccounts({ autoEnabled, onAutoStatus }: {
         </div> : <p role="status" className="text-sm text-gray-500 dark:text-gray-400">
           {refreshingAgy ? "Checking agy quota…" : agyUsageError ?? "Quota is unavailable."}
         </p>}
-        {currentAgyAccount && <ProviderWarmup key={currentAgyAccount.id} provider="agy" id={currentAgyAccount.id} disabled={capturing || !!workingId || auto.checking}
-          getWindow={() => agyWarmupWindow(currentAgyUsage?.gemini, agyUsage?.reportedAt ?? 0)} />}
-        {currentAgyAccount && removeControl(currentAgyAccount.id)}
         {!loading && agyAccounts.length < 2 && (
           <p className="mt-3 text-xs text-gray-500 dark:text-gray-400">
             {agyAccounts.length === 0
-              ? "To switch this CLI login, use Capture agy for each Google account while signed in to agy."
-              : "Sign in to your other Google account in agy and click Capture agy to make it available for switching."}
+              ? "To switch this CLI login, use Settings → Capture agy for each Google account while signed in to agy."
+              : "Sign in to your other Google account in agy and choose Settings → Capture agy to make it available for switching."}
           </p>
         )}
       </div>

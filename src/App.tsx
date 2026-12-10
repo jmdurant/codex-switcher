@@ -2230,10 +2230,7 @@ function App() {
                 {/* Active Account */}
                 {activeAccount &&
                   matchesAccountSearch(activeAccount, normalizedAccountSearchQuery) && (
-                    <section>
-                      <h2 className="text-sm font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider mb-4">
-                        Active Account
-                      </h2>
+                    <section aria-label="Active Codex account">
                       <AccountCard
                         account={activeAccount}
                         onCompare={() => setCompareOpen(true)}

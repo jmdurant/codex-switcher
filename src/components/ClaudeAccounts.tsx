@@ -1,3 +1,4 @@
+import { ProviderAccountSettings } from "./ProviderAccountSettings";
 import { ProviderWarmup } from "./ProviderWarmup";
 import { claudeWarmupWindow } from "../lib/providerWarmup";
 import { claudeWindowRemaining } from "../lib/claudeQuota";
@@ -141,30 +142,30 @@ export function ClaudeAccounts({ autoEnabled, onAutoStatus }: {
   return <section className="mt-8 min-w-0 border-t border-gray-200 pt-6 xl:mt-0 xl:border-t-0 xl:pt-0 dark:border-gray-800" aria-labelledby="claude-heading">
     <div className="flex flex-wrap items-start justify-between gap-4">
       <h2 id="claude-heading" className="text-lg font-semibold text-gray-900 dark:text-gray-100">Claude Code</h2>
-      <form className="flex flex-wrap gap-2" onSubmit={(event) => { event.preventDefault(); void run("capture_claude_account", { name: name.trim() }, "Claude login captured. Capturing the same account updates its saved login."); }}>
-        <input aria-label="Claude account name" placeholder="Account name (optional)" value={name} onChange={(e) => setName(e.target.value)} disabled={busy || auto.checking}
-          className="min-w-0 rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100" />
-        <button type="submit" disabled={busy || auto.checking} className={button}>{busy ? "Working…" : "Capture Session"}</button>
-        {guidedSignIn && <button type="button" disabled={busy || auto.checking} className={button}
-          onClick={() => void run("add_provider_account", { provider: "claude" }, "Claude account added.")}>Add Claude account</button>}
-      </form>
     </div>
     <div className="mt-4 rounded-xl border border-gray-200 bg-white p-5 dark:border-gray-700 dark:bg-gray-900">
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-        <div>
+      <div className="mb-3 flex items-start justify-between gap-2">
+        <div className="min-w-0 break-words">
           <h3 className="text-sm font-semibold text-gray-900 dark:text-gray-100">Subscription usage</h3>
           <p className="mt-1 text-xs text-gray-500">Current CLI login: {state?.current_email ?? "No subscription login found"}</p>
         </div>
-        <div className="flex flex-wrap gap-2">
+        <ProviderAccountSettings provider="Claude" onClose={() => setRemoveId(id => id === currentAccount?.id ? null : id)}>
+          <form className="grid gap-2" onSubmit={(event) => { event.preventDefault(); void run("capture_claude_account", { name: name.trim() }, "Claude login captured. Capturing the same account updates its saved login."); }}>
+            <input aria-label="Claude account name" placeholder="Account name (optional)" value={name} onChange={(e) => setName(e.target.value)} disabled={busy || auto.checking}
+              className="min-w-0 rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100" />
+            <button type="submit" disabled={busy || auto.checking} className={button}>{busy ? "Working…" : "Capture Session"}</button>
+            {guidedSignIn && <button type="button" disabled={busy || auto.checking} className={button}
+              onClick={() => void run("add_provider_account", { provider: "claude" }, "Claude account added.")}>Add Claude account</button>}
+          </form>
+          {currentAccount && warmup(currentAccount)}
           <button disabled={busy || loading || auto.checking} className={button} onClick={() => void load()}>Refresh</button>
           <button disabled={busy || !state || auto.checking} className={button} onClick={() => void run("set_claude_usage_tracking", { enabled: !state?.usage_tracking_enabled }, state?.usage_tracking_enabled ? "Usage tracking disabled; your previous status line was restored." : "Usage tracking enabled. Restart Claude Code and send a message to report usage.")}>
             {state?.usage_tracking_enabled ? "Disable usage tracking" : "Enable usage tracking"}
           </button>
           {currentAccount && removeControls(currentAccount.id)}
           <button className={button} onClick={() => void openExternalUrl("https://claude.ai/settings/usage").catch((e) => setError(message(e)))}>Open Claude usage</button>
-        </div>
+        </ProviderAccountSettings>
       </div>
-      {currentAccount && warmup(currentAccount)}
       {state?.usage ? <ClaudeUsageView usage={state.usage} /> : <p className="text-sm text-gray-500">
         {loading ? "Checking Claude Code…" : state?.usage_tracking_enabled ? "Waiting for Claude Code to report its 5-hour and weekly limits after a response." : "Enable usage tracking to collect limits reported by Claude Code. Your existing status line is preserved."}
       </p>}

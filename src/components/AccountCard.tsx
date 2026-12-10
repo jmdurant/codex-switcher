@@ -371,24 +371,28 @@ export function AccountCard({
           >
             {planDisplay}
           </span>
-          <ResetCreditsMenu
-            compact={compactResetCredits}
-            resetCredits={resetCredits}
-            stale={resetCreditsStale}
-            accountId={account.id}
-            accountName={masked ? "Masked account" : account.name}
-            active={account.is_active}
-            onRedeemed={async () => {
-              await Promise.allSettled([loadResetCredits(), onRefresh()]);
-            }}
-          />
+          <div className="flex min-w-0 max-w-full items-center gap-1.5 empty:hidden">
+            {onCompare && (
+              <button type="button" aria-haspopup="dialog" onClick={onCompare}
+                className="shrink-0 rounded-lg border border-gray-300 px-2 py-1 text-xs font-medium text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:text-gray-200 dark:hover:bg-gray-800">
+                Compare options
+              </button>
+            )}
+            <ResetCreditsMenu
+              compact={compactResetCredits}
+              resetCredits={resetCredits}
+              stale={resetCreditsStale}
+              accountId={account.id}
+              accountName={masked ? "Masked account" : account.name}
+              active={account.is_active}
+              onRedeemed={async () => {
+                await Promise.allSettled([loadResetCredits(), onRefresh()]);
+              }}
+            />
+          </div>
         </div>
       </div>
 
-      {onCompare && <button type="button" aria-haspopup="dialog" onClick={onCompare}
-        className="mb-3 rounded-lg border border-gray-300 px-3 py-1.5 text-sm font-medium text-gray-700 hover:bg-gray-50 dark:border-gray-600 dark:text-gray-200 dark:hover:bg-gray-800">
-        Compare options
-      </button>}
       {/* Usage */}
       <div className="mb-3">
         <UsageBar usage={account.usage} loading={isRefreshing || account.usageLoading} />
