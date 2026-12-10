@@ -1,3 +1,5 @@
+import { ProviderWarmup } from "./ProviderWarmup";
+import { agyWarmupWindow } from "../lib/providerWarmup";
 import { ProviderSwitchDialog } from "./ProviderSwitchDialog";
 import { useCallback, useEffect, useState } from "react";
 import type { AgyQuotaGroup, AgyUsageInfo, AntigravityAccountInfo, AntigravityUsageInfo } from "../types";
@@ -82,7 +84,7 @@ interface SavedAgyQuota {
   reported_at: string;
 }
 
-function SavedAgyQuotaView({ accountId, refresh }: { accountId: string; refresh: number }) {
+function SavedAgyQuotaView({ accountId, refresh, canWarm }: { accountId: string; refresh: number; canWarm: boolean }) {
   const [report, setReport] = useState<SavedAgyQuota | null>(null);
   const [checking, setChecking] = useState(true);
   useEffect(() => {
@@ -105,6 +107,7 @@ function SavedAgyQuotaView({ accountId, refresh }: { accountId: string; refresh:
     return () => { stopped = true; window.clearInterval(timer); };
   }, [accountId, refresh]);
   return <div className="my-3">
+    {canWarm && <ProviderWarmup provider="agy" id={accountId} getWindow={() => agyWarmupWindow(report?.usage.gemini, Date.parse(report?.reported_at ?? ""))} />}
     {report ? <>
       <div className="grid gap-2 sm:grid-cols-2">
         <AgyQuota title="Gemini models" group={report.usage.gemini} />
@@ -227,7 +230,7 @@ export function AntigravityAccounts({ autoEnabled, onAutoStatus }: {
 
   const agyAccounts = accounts.filter((account) => account.agy_cli);
   const agyAccountId = agyAccounts.find((account) => account.is_active)?.id ?? null;
-  const [agyUsage, setAgyUsage] = useState<{ accountId: string | null; usage: AgyUsageInfo } | null>(null);
+  const [agyUsage, setAgyUsage] = useState<{ reportedAt: number; accountId: string | null; usage: AgyUsageInfo } | null>(null);
   const [agyUsageError, setAgyUsageError] = useState<string | null>(null);
   const [refreshingAgy, setRefreshingAgy] = useState(false);
   const [agyRefresh, setAgyRefresh] = useState(0);
@@ -257,7 +260,7 @@ export function AntigravityAccounts({ autoEnabled, onAutoStatus }: {
       try {
         const usage = await invokeBackend<AgyUsageInfo>("get_agy_usage");
         if (!stopped) {
-          setAgyUsage({ accountId: agyAccountId, usage });
+          setAgyUsage({ reportedAt: Date.now(), accountId: agyAccountId, usage });
           setAgyUsageError(null);
         }
       } catch (err) {
@@ -480,6 +483,8 @@ export function AntigravityAccounts({ autoEnabled, onAutoStatus }: {
         </div> : <p role="status" className="text-sm text-gray-500 dark:text-gray-400">
           {refreshingAgy ? "Checking agy quota…" : agyUsageError ?? "Quota is unavailable."}
         </p>}
+        {currentAgyAccount && <ProviderWarmup key={currentAgyAccount.id} provider="agy" id={currentAgyAccount.id} disabled={capturing || !!workingId || auto.checking}
+          getWindow={() => agyWarmupWindow(currentAgyUsage?.gemini, agyUsage?.reportedAt ?? 0)} />}
         {currentAgyAccount && removeControl(currentAgyAccount.id)}
         {!loading && agyAccounts.length < 2 && (
           <p className="mt-3 text-xs text-gray-500 dark:text-gray-400">
@@ -606,7 +611,7 @@ export function AntigravityAccounts({ autoEnabled, onAutoStatus }: {
                 {account.email && account.email !== account.name && <p className="truncate text-xs text-gray-500 dark:text-gray-400">{account.email}</p>}
                 </div>
               </div>
-              {account.agy_cli && <SavedAgyQuotaView accountId={account.id} refresh={agyRefresh} />}
+              {account.agy_cli && <SavedAgyQuotaView accountId={account.id} refresh={agyRefresh} canWarm={account.can_warm_inactive} />}
               <button
                   onClick={() => void switchAccount(account.id)}
                   disabled={workingId !== null || capturing || auto.checking}

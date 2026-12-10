@@ -12,7 +12,7 @@ export interface AutoQuotaSource {
 }
 
 /** Revalidate both sides after scanning; a failed account never blocks other candidates. */
-export async function findAutoQuotaSwitch(source: AutoQuotaSource, excludedIds: ReadonlySet<string>, policy: AutoQuotaPolicy = DEFAULT_AUTO_QUOTA_POLICY) {
+export async function findAutoQuotaSwitch(source: AutoQuotaSource, excludedIds: ReadonlySet<string>, policy: AutoQuotaPolicy = DEFAULT_AUTO_QUOTA_POLICY, trigger: "timer" | "quota_event" = "timer") {
   const trace = (event: string, detail?: Record<string, unknown>) => source.trace?.(event, detail);
   const accounts = await source.listAccounts();
   const active = accounts.find(a => a.is_active && a.auth_mode === "chat_g_p_t");
@@ -48,7 +48,7 @@ export async function findAutoQuotaSwitch(source: AutoQuotaSource, excludedIds: 
   trace("active_quota", { activeId: active.id, remaining: state.remaining, available: state.available, needsRefresh: state.needsRefresh, windows: state.windows });
   if (source.cancelled()) { trace("cancelled_after_active_usage", { activeId: active.id }); return undefined; }
   if (state.needsRefresh) { trace("active_usage_unusable", { activeId: active.id }); return undefined; }
-  if (state.available && !policy.useExpiringFiveHourQuota) { trace("active_quota_available", { activeId: active.id }); return undefined; }
+  if (state.available && (trigger === "quota_event" || !policy.useExpiringFiveHourQuota)) { trace("active_quota_available", { activeId: active.id }); return undefined; }
   if (expiringFiveHourReset(current, source.now(), policy) !== null) { trace("draining_active_five_hour_window", { activeId: active.id }); return undefined; }
   const candidates = accounts.filter(a => !a.is_active && a.auth_mode === "chat_g_p_t" && !excludedIds.has(a.id));
   const refreshed = [current];

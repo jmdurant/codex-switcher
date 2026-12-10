@@ -134,6 +134,20 @@ pub(super) fn read_usage(credential: &[u8]) -> Result<AgyUsageInfo> {
     Ok(usage)
 }
 
+pub(super) fn warm_gemini_pool() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut command = Command::new(provider_executable("agy")?);
+    command.current_dir(directory.path()).stdin(Stdio::null()).args([
+        "--model", "gemini-4-hydrogen-low", "--mode", "plan", "--disable-slash-commands",
+        "--print-timeout", "30s", "--output-format", "json", "--print", "Reply only OK.",
+    ]);
+    let output = super::claude::run_command(&mut command, 40)?;
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    ensure!(output.status.success() && response["status"] == "SUCCESS",
+        "agy could not warm this login with Gemini 4 Hydrogen Low. Check model access and quota.");
+    Ok(())
+}
+
 pub(super) fn query_usage() -> Result<AgyUsageInfo> {
     let mut output = tempfile::tempfile()?;
     let mut command = Command::new(provider_executable("agy")?);

@@ -202,6 +202,11 @@ It never redeems banked resets. A one-minute cooldown between attempts and a
 five-minute hold on returning to the account just left prevent repeated switches.
 The setting is saved separately from the old automatic-failover preference.
 
+While Auto-select is enabled, the desktop app also checks the local Codex
+diagnostic database for new rate-limit notifications every three seconds. A
+notification can bring the next verified quota check forward. The regular
+30-second check covers missed notifications and installations without these logs.
+
 **Use expiring 5-hour quota first** also defaults to on under auto-selection.
 Choose a lead time of 15 minutes, 30 minutes, 1 hour (default), or 2 hours.
 This may switch away from a healthy weekly-only account to use an account whose
@@ -310,6 +315,19 @@ Timed warm-up checks the schedule every 30 seconds, runs each configured minute
 only once per day, and skips missed times if the machine was asleep instead of
 warming accounts late.
 
+Captured **agy** and **Claude Code** logins have their own **Auto warm-up**
+checkbox in the desktop app. **Menu → Auto warm-up all** enables automatic warm-up
+for every eligible Codex, Claude Code, and agy login. Turning it off restores
+each account’s individual setting. agy sends one short prompt to
+Gemini 4 Hydrogen Low when its Gemini quota is fresh and unused. Claude Code
+uses Haiku and requires usage tracking. It can also warm after a previously
+reported five-hour deadline passes while the reported weekly window still has
+quota. The app remembers attempts across restarts. If a provider has only a
+weekly limit, the switcher looks for a fresh weekly window. Linux supports
+warming inactive agy logins through a private keyring. On macOS and Windows,
+agy warm-up runs on the current login. Saved Claude logins can warm on all
+three platforms.
+
 ## Claude Code
 
 The **Claude Code** section manages subscription logins on Windows, macOS, and
@@ -359,6 +377,22 @@ under that account. This shares the history, including files Claude read, with
 the incoming account. The session that reported exhaustion receives `Continue`
 automatically. Other linked copies open without a new prompt. Standalone Claude
 processes must exit before switching.
+
+On Linux, Claude Code can receive an advance warning when an active window reaches
+90% used and another saved login has recent quota in both windows. With Claude
+auto-switch and usage tracking enabled, the switcher sends one warning per
+reporting session, account, and window reset. Claude receives the warning through
+a local development channel and can leave a checkpoint before the switch at 100%.
+A jump straight to exhaustion can skip the warning.
+
+Install the channel from this checkout and launch a Claude terminal with it enabled.
+Companion 0.2.43 preserves these options when it reopens the conversation.
+
+```bash
+python3 scripts/claude-handoff-channel.py --install
+claude --mcp-config "$HOME/.codex-switcher/claude-handoff.json" --dangerously-load-development-channels server:account_handoff
+```
+
 Native macOS Keychain and Unix process
 checks require validation on those systems; the local integration checks were
 performed on Windows with isolated test credentials.

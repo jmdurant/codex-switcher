@@ -274,6 +274,11 @@ pub(super) fn read_usage_for_view(
         .and_then(|record| record.for_view(Utc::now().timestamp(), inactive)))
 }
 
+pub(super) fn last_five_hour_reset(paths: &ClaudePaths, identity: &str) -> Result<Option<i64>> {
+    Ok(read_record(&paths.data, identity)?.and_then(|record|
+        record.usage.five_hour.or(record.previous_five_hour).map(|window| window.resets_at)))
+}
+
 fn read_record(data: &Path, identity: &str) -> Result<Option<UsageRecord>> {
     let mut path = usage_path(data, identity);
     if !path.try_exists()? {

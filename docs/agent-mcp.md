@@ -17,10 +17,12 @@ For Codex, copy the configuration shown in the settings panel into the user-leve
 codex mcp add account_switcher -- 'C:\Users\you\AppData\Local\Codex Switcher\codex-switcher.exe' --mcp
 ```
 
-Other local MCP clients use the same executable and `args: ["--mcp"]`. The transport
-supports MCP 2024-11-05 through 2025-11-25 lifecycle negotiation, tool discovery,
-tool calls, notifications and ping. Codex configuration reference:
-https://developers.openai.com/codex/mcp
+Other local MCP clients use the same executable and `args: ["--mcp"]`. The server
+supports MCP `2026-07-28` over stdio. Modern clients can call `server/discover`
+or invoke the tools directly with per-request version and capability metadata.
+Clients using revisions from `2024-11-05` through `2025-11-25` can keep using
+the `initialize` handshake. Both paths expose the same six tools and permissions.
+
 
 ## Tools
 
@@ -32,6 +34,14 @@ https://developers.openai.com/codex/mcp
 | `get_operation_status` | Reads the journal using `operation_id`, including startup verification reported by the companion extension. |
 | `list_operations` | Lists the latest 30 operations so a reconnected agent can locate an earlier request. |
 | `use_reset` | Accepts `account_id`, `credit_id`, and a UUID `operation_id`; spends only that available Codex reset on the active account if policy and fresh quota allow it. |
+
+For agy, each account row includes `usage_reported_at`, the observation time
+for its Gemini and Claude/GPT quota. Compare this with `checked_at` when choosing
+an account. The list reads saved reports for inactive accounts. Pass an
+`account_id` on Linux to refresh an inactive report older than a minute
+using a private keyring. Other
+platforms return the last saved reading. If no reading is available, both
+`usage` and `usage_reported_at` are null.
 
 Use account IDs returned by `get_quota_options`, not email addresses. Save the
 operation UUID before calling a mutation. A retry with the same UUID and same

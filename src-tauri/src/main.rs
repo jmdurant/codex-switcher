@@ -4,8 +4,8 @@
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
     #[cfg(target_os = "linux")]
-    if args.get(1).is_some_and(|v| v == "--agy-isolated-quota") {
-        if codex_switcher_lib::auth::provider_login::print_isolated_agy_quota().is_err() {
+    if args.get(1).is_some_and(|v| v == "--agy-isolated-quota" || v == "--agy-isolated-warmup") {
+        if codex_switcher_lib::auth::provider_login::print_isolated_agy_quota(args[1] == "--agy-isolated-warmup").is_err() {
             std::process::exit(1);
         }
         return;

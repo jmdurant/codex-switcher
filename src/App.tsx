@@ -1,3 +1,4 @@
+import { AutoWarmupAllContext } from "./components/ProviderWarmup";
 import { subscribeToTauriEvents } from "./lib/tauriEvents";
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -1033,13 +1034,6 @@ function App() {
     []
   );
 
-  const headerAutoWarmupLabel = useMemo(() => {
-    if (autoWarmupRunningIds.size > 0) return "Auto warming...";
-    return autoWarmupAllEnabled || autoWarmupAccountIds.size > 0
-      ? "Auto: on"
-      : "Auto: off";
-  }, [autoWarmupAccountIds.size, autoWarmupAllEnabled, autoWarmupRunningIds]);
-
   const timedWarmupTargetsReady = useMemo(
     () =>
       accounts.length > 0 &&
@@ -1734,10 +1728,10 @@ function App() {
                         setIsNavMenuOpen(false);
                         setAutoWarmupAllEnabled((prev) => !prev);
                       }}
-                      disabled={accounts.length === 0}
+                      aria-pressed={autoWarmupAllEnabled}
                       className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 disabled:opacity-50 dark:text-white dark:hover:bg-neutral-900"
                     >
-                      <span>Auto Warm Up</span>
+                      <span>Auto warm-up all</span>
                       <span
                         className={`rounded-md px-1.5 py-0.5 text-[11px] font-medium ${
                           autoWarmupAllEnabled
@@ -1745,7 +1739,7 @@ function App() {
                             : "bg-gray-100 text-gray-500 dark:bg-gray-800 dark:text-gray-400"
                         }`}
                       >
-                        {headerAutoWarmupLabel}
+                        {autoWarmupAllEnabled ? "On" : "Off"}
                       </span>
                     </button>
                     <button
@@ -2388,8 +2382,10 @@ function App() {
             )}
           </section>
           <div className="min-w-0 xl:space-y-8">
-            <ClaudeAccounts autoEnabled={claudeAutoEnabled} onAutoStatus={setClaudeAutoStatus} />
-            <AntigravityAccounts autoEnabled={agyAutoEnabled} onAutoStatus={setAgyAutoStatus} />
+            <AutoWarmupAllContext.Provider value={autoWarmupAllEnabled}>
+              <ClaudeAccounts autoEnabled={claudeAutoEnabled} onAutoStatus={setClaudeAutoStatus} />
+              <AntigravityAccounts autoEnabled={agyAutoEnabled} onAutoStatus={setAgyAutoStatus} />
+            </AutoWarmupAllContext.Provider>
           </div>
         </div>
       </main>

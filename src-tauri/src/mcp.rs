@@ -19,7 +19,18 @@ use tauri::Emitter;
 use uuid::Uuid;
 
 const MAX_MESSAGE: usize = 64 * 1024;
-const PROTOCOL: &str = "2025-11-25";
+const MODERN_PROTOCOL: &str = "2026-07-28";
+const LEGACY_PROTOCOL: &str = "2025-11-25";
+const SUPPORTED_VERSIONS: [&str; 5] = [
+    MODERN_PROTOCOL, LEGACY_PROTOCOL, "2025-06-18", "2025-03-26", "2024-11-05",
+];
+const VERSION_META: &str = "io.modelcontextprotocol/protocolVersion";
+const CAPABILITIES_META: &str = "io.modelcontextprotocol/clientCapabilities";
+const SERVER_INSTRUCTIONS: &str = "Use get_quota_options before acting. The running desktop app controls permissions and finishes queued operations independently. Save each operation_id before a switch; reconnect and check its status. Never interpret unavailable quota as zero. Never repeat an uncertain reset using a new operation_id.";
+
+fn server_info() -> Value {
+    json!({"name":"ai-account-switcher","version":env!("CARGO_PKG_VERSION")})
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -341,7 +352,7 @@ pub fn tools_list() -> Value {
     };
     let providers = vec!["codex", "claude", "agy"];
     json!({"tools":[
-        tool("get_quota_options", "Read captured accounts and available quota for a provider. Defaults to Codex, which also reports banked resets. Claude provides recent status-line reports. Claude and agy also report the signed-in account and its available quota in current_login, even before capture when all accounts are allowed. Credentials are never returned.", json!({"account_id":uuid,"provider":{"type":"string","enum":providers}}), vec![],true),
+        tool("get_quota_options", "Read captured accounts and available quota for a provider. Defaults to Codex, which also reports banked resets. Claude provides recent status-line reports. Saved agy accounts include their last available quota and usage_reported_at timestamp. Pass account_id to refresh an inactive agy login on Linux. Claude and agy also report the signed-in account and its available quota in current_login, even before capture when all accounts are allowed. Credentials are never returned.", json!({"account_id":uuid,"provider":{"type":"string","enum":providers}}), vec![],true),
         tool("switch_and_resume", "Queue an account switch in the running app. Save work first. May stop ALL local Codex sessions sharing auth; supported IDE terminals are captured and resume is requested. The app continues if this MCP connection dies. Supply a fresh UUID operation_id and reuse it for retries. expected_active_account_id prevents stale decisions. Check get_operation_status after reconnecting; resume requested is not verified continuation.", json!({"account_id":uuid,"expected_active_account_id":uuid,"operation_id":uuid}),vec!["account_id","expected_active_account_id","operation_id"],false),
         tool("switch_provider_account", "Queue a Claude Code or agy login switch. Use IDs from get_quota_options for that provider and supply a UUID operation_id. The selected login must still be live, the target needs verified quota, and running provider sessions block switching. Check get_operation_status afterward, then start the CLI with the selected login.", json!({"provider":{"type":"string","enum":providers.iter().filter(|p| **p != "codex").collect::<Vec<_>>()},"account_id":uuid,"expected_active_account_id":uuid,"operation_id":uuid}),vec!["provider","account_id","expected_active_account_id","operation_id"],false),
         tool("get_operation_status", "Read a durable operation outcome using the SAME operation_id. Uncertain/interrupted outcomes need inspection, never a new spend request. Completed switching reports separately whether resume was verified.",json!({"operation_id":uuid}),vec!["operation_id"],true),
@@ -353,35 +364,68 @@ pub fn tools_list() -> Value {
 pub fn run_stdio() -> Result<()> {
     let input = std::io::stdin();
     let mut input = input.lock();
-    let output = std::io::stdout();
-    let mut output = output.lock();
+    // Keep reading stdio while a modern tool call waits for the GUI. Cancellation
+    // suppresses its reply; an already committed switch retains its operation ID.
+    let outstanding = std::sync::Mutex::new(std::collections::HashMap::<String, bool>::new());
     let mut initialized = false;
-    loop {
-        let mut line = Vec::new();
-        let count = input
-            .by_ref()
-            .take((MAX_MESSAGE + 1) as u64)
-            .read_until(b'\n', &mut line)?;
-        if count == 0 {
-            break;
+    std::thread::scope(|scope| -> Result<()> {
+        loop {
+            let mut line = Vec::new();
+            let count = input.by_ref().take((MAX_MESSAGE + 1) as u64).read_until(b'\n', &mut line)?;
+            if count == 0 { return Ok(()); }
+            if line.len() > MAX_MESSAGE { bail!("MCP request too large"); }
+            let request = match serde_json::from_slice::<Value>(&line) {
+                Ok(request) => request,
+                Err(_) => {
+                    write_response(&json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}))?;
+                    continue;
+                }
+            };
+            if request["jsonrpc"] == "2.0" && request.get("id").is_none()
+                && request["method"] == "notifications/cancelled" {
+                if let Some(id) = request["params"].get("requestId") {
+                    if let Some(cancelled) = outstanding.lock().unwrap().get_mut(&id.to_string()) {
+                        *cancelled = true;
+                    }
+                }
+                continue;
+            }
+            if request["method"] == "tools/call" && request["params"]["_meta"][VERSION_META] == MODERN_PROTOCOL
+                && request.get("id").is_some() {
+                let id = request["id"].to_string();
+                let mut calls = outstanding.lock().unwrap();
+                if calls.contains_key(&id) || calls.len() >= 32 {
+                    write_response(&json!({"jsonrpc":"2.0","id":request["id"],"error":{
+                        "code":-32600,"message":"Duplicate request ID or too many pending requests"}}))?;
+                    continue;
+                }
+                calls.insert(id.clone(), false);
+                drop(calls);
+                let outstanding = &outstanding;
+                scope.spawn(move || {
+                    let response = handle_rpc(request, &mut false);
+                    let mut calls = outstanding.lock().unwrap();
+                    if calls.remove(&id) == Some(false) {
+                        if let Some(response) = response {
+                            if let Err(error) = write_response(&response) { eprintln!("MCP stdout: {error}"); }
+                        }
+                    }
+                });
+            } else if let Some(response) = handle_rpc(request, &mut initialized) {
+                write_response(&response)?;
+            }
         }
-        if line.len() > MAX_MESSAGE {
-            bail!("MCP request too large");
-        }
-        let response = match serde_json::from_slice::<Value>(&line) {
-            Ok(request) => handle_rpc(request, &mut initialized),
-            Err(_) => Some(
-                json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}),
-            ),
-        };
-        if let Some(response) = response {
-            serde_json::to_writer(&mut output, &response)?;
-            writeln!(output)?;
-            output.flush()?;
-        }
-    }
+    })
+}
+
+fn write_response(response: &Value) -> Result<()> {
+    let mut output = std::io::stdout().lock();
+    serde_json::to_writer(&mut output, response)?;
+    writeln!(output)?;
+    output.flush()?;
     Ok(())
 }
+
 fn handle_rpc(request: Value, initialized: &mut bool) -> Option<Value> {
     let id = request.get("id").cloned();
     let method = request.get("method").and_then(Value::as_str);
@@ -390,7 +434,7 @@ fn handle_rpc(request: Value, initialized: &mut bool) -> Option<Value> {
         || method.is_none()
         || id
             .as_ref()
-            .is_some_and(|v| !v.is_string() && !v.is_number())
+            .is_some_and(|v| !v.is_string() && !v.is_i64() && !v.is_u64())
     {
         return Some(error(-32600, "Invalid request"));
     }
@@ -398,7 +442,30 @@ fn handle_rpc(request: Value, initialized: &mut bool) -> Option<Value> {
         return None;
     }
     let params = request.get("params").cloned().unwrap_or(json!({}));
-    let result = match method.unwrap() {
+    let method = method.unwrap();
+    let meta = &params["_meta"];
+    let modern = method == "server/discover" || meta.get(VERSION_META).is_some()
+        || meta.get(CAPABILITIES_META).is_some() || meta.get("io.modelcontextprotocol/clientInfo").is_some();
+    if modern {
+        let Some(version) = meta[VERSION_META].as_str() else {
+            return Some(error(-32602, "Missing or invalid protocol version metadata"));
+        };
+        if version != MODERN_PROTOCOL {
+            let mut response = error(-32022, "Unsupported protocol version");
+            response["error"]["data"] = json!({"supported":SUPPORTED_VERSIONS,"requested":version});
+            return Some(response);
+        }
+        if !meta[CAPABILITIES_META].is_object() {
+            return Some(error(-32602, "Missing or invalid client capabilities"));
+        }
+    }
+    let mut result = match method {
+        "server/discover" => json!({
+            "supportedVersions": SUPPORTED_VERSIONS,
+            "capabilities": {"tools":{}},
+            "instructions": SERVER_INSTRUCTIONS,
+        }),
+        "initialize" if modern => return Some(error(-32601, "Use server/discover for this revision")),
         "initialize" => {
             if *initialized {
                 return Some(error(-32600, "Already initialized"));
@@ -408,17 +475,18 @@ fn handle_rpc(request: Value, initialized: &mut bool) -> Option<Value> {
             }
             *initialized = true;
             let requested = params["protocolVersion"].as_str().unwrap();
-            let version =
-                if ["2024-11-05", "2025-03-26", "2025-06-18", PROTOCOL].contains(&requested) {
-                    requested
-                } else {
-                    PROTOCOL
-                };
-            json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"ai-account-switcher","version":env!("CARGO_PKG_VERSION")},
-                "instructions":"Use get_quota_options before acting. The running desktop app controls permissions and finishes queued operations independently. Save each operation_id before a switch; reconnect and check its status. Never interpret unavailable quota as zero. Never repeat an uncertain reset using a new operation_id."})
+            let version = if SUPPORTED_VERSIONS[1..].contains(&requested) {
+                requested
+            } else {
+                LEGACY_PROTOCOL
+            };
+            json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":server_info(),
+                "instructions":SERVER_INSTRUCTIONS})
         }
         "ping" => json!({}),
-        _ if !*initialized => return Some(error(-32002, "Initialize first")),
+        _ if !modern && !*initialized => return Some(if matches!(method, "tools/list" | "tools/call") {
+            error(-32602, "Provide request metadata or initialize a legacy connection")
+        } else { error(-32601, "Method not found") }),
         "tools/list" => tools_list(),
         "tools/call" => {
             let Some(name) = params["name"].as_str() else {
@@ -443,6 +511,14 @@ fn handle_rpc(request: Value, initialized: &mut bool) -> Option<Value> {
         }
         _ => return Some(error(-32601, "Method not found")),
     };
+    if modern {
+        result["resultType"] = json!("complete");
+        result["_meta"] = json!({"io.modelcontextprotocol/serverInfo":server_info()});
+        if matches!(method, "server/discover" | "tools/list") {
+            result["ttlMs"] = json!(0);
+            result["cacheScope"] = json!("public");
+        }
+    }
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
 fn call_app(name: &str, args: &Value) -> Result<Value> {
@@ -719,6 +795,7 @@ fn provider_quota_options(args: QuotaArgs, settings: AgentAccess) -> Result<Valu
             let usage = if settings.allow_all_accounts || saved.iter().any(|account| account.agy_cli && account.is_active && allowed(&account.id)) {
                 auth::get_live_agy_usage().ok()
             } else { None };
+            let live_reported_at = Utc::now();
             let live_email = usage.as_ref().and_then(|report| report.email.as_deref());
             let captured_id = live_email.and_then(|email| saved.iter().find(|account| {
                 account.agy_cli && account.email.as_deref() == Some(email)
@@ -740,8 +817,22 @@ fn provider_quota_options(args: QuotaArgs, settings: AgentAccess) -> Result<Valu
                 account.is_active = account.is_active && live_email.is_some() && account.email.as_deref() == live_email;
                 if account.is_active { active = Some(account.id.clone()); }
                 if requested(&account.id) {
-                    let report = if account.is_active { usage.as_ref() } else { None };
-                    accounts.push(json!({"account":account,"usage":report}));
+                    let report = if account.is_active {
+                        usage.clone().map(|usage| auth::SavedAgyQuota {
+                            usage,
+                            reported_at: live_reported_at,
+                        })
+                    } else if args.account_id.is_some() {
+                        auth::saved_agy_quota(&account.id).ok().flatten()
+                    } else {
+                        // A bulk read must not launch a separate CLI for every saved login.
+                        auth::antigravity::cached_agy_quota(&account.id).ok().flatten()
+                    };
+                    accounts.push(json!({
+                        "account": account,
+                        "usage": report.as_ref().map(|r| &r.usage),
+                        "usage_reported_at": report.as_ref().map(|r| r.reported_at),
+                    }));
                 }
             }
         }
@@ -1055,20 +1146,44 @@ mod tests {
     }
 
     #[test]
+    fn modern_requests_negotiate_independently_of_legacy_initialization() {
+        let mut initialized = false;
+        let request = |method, version| json!({
+            "jsonrpc":"2.0","id":1,"method":method,
+            "params":{"_meta":{(VERSION_META):version,(CAPABILITIES_META):{}}}
+        });
+        let list = handle_rpc(request("tools/list", MODERN_PROTOCOL), &mut initialized).unwrap();
+        assert_eq!(list["result"]["tools"], tools_list()["tools"]);
+        assert_eq!(list["result"]["resultType"], "complete");
+        assert_eq!(list["result"]["ttlMs"], 0);
+        assert!(!initialized);
+        let discover = handle_rpc(request("server/discover", MODERN_PROTOCOL), &mut initialized).unwrap();
+        assert_eq!(discover["result"]["supportedVersions"], json!(SUPPORTED_VERSIONS));
+        assert_eq!(discover["result"]["_meta"]["io.modelcontextprotocol/serverInfo"], server_info());
+        let mut missing = request("tools/list", MODERN_PROTOCOL);
+        missing["params"]["_meta"].as_object_mut().unwrap().remove(CAPABILITIES_META);
+        assert_eq!(handle_rpc(missing, &mut initialized).unwrap()["error"]["code"], -32602);
+        initialized = true;
+        let wrong = handle_rpc(request("tools/call", "2099-01-01"), &mut initialized).unwrap();
+        assert_eq!(wrong["error"]["code"], -32022);
+        assert_eq!(wrong["error"]["data"]["supported"], json!(SUPPORTED_VERSIONS));
+    }
+
+    #[test]
     fn mcp_lifecycle_and_tool_schemas_do_not_expose_raw_backend_dispatch() {
         let mut initialized = false;
         let call = |id, method: &str, params: Value| json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
         assert_eq!(
             handle_rpc(call(1, "tools/list", json!({})), &mut initialized).unwrap()["error"]
                 ["code"],
-            -32002
+            -32602
         );
         let response = handle_rpc(
-            call(2, "initialize", json!({"protocolVersion":PROTOCOL})),
+            call(2, "initialize", json!({"protocolVersion":LEGACY_PROTOCOL})),
             &mut initialized,
         )
         .unwrap();
-        assert_eq!(response["result"]["protocolVersion"], PROTOCOL);
+        assert_eq!(response["result"]["protocolVersion"], LEGACY_PROTOCOL);
         assert!(handle_rpc(
             json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
             &mut initialized

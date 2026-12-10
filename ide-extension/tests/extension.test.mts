@@ -199,7 +199,7 @@ async function scenario(options: {
   policy?: "off" | "ask";
   clearAtReady?: boolean; clearAfterPrompt?: boolean; expectCleanup?: boolean;
   networkFailureAtSwitch?: boolean;
-  ordinary?: boolean; restoreOnly?: boolean;
+  ordinary?: boolean; restoreOnly?: boolean; manualTurn?: boolean; draft?: boolean;
 } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "switcher-extension-test-"));
   assert.ok(path.resolve(root).startsWith(path.resolve(os.tmpdir()) + path.sep));
@@ -209,6 +209,7 @@ async function scenario(options: {
   const newlines: boolean[] = [];
   const launches: string[][] = [];
   const messages: string[] = [];
+  let switchTurnStarted = false;
   let status = options.capturedStatus ?? "active";
   let goalChanges: Record<string, unknown> = {};
   let goalCleared = false;
@@ -257,7 +258,7 @@ async function scenario(options: {
     clearInterval: (ms: number) => intervals.delete(ms),
     testSessionCwd: root,
     readTestGoal: (threadId: string) => { if (options.goalUnavailable) throw new Error("goal API unavailable"); return goalCleared || options.ordinary ? null : ({ threadId, objective: "Finish existing task", status, tokenBudget: 10000, tokensUsed: 100, createdAt: 1, ...goalChanges }); },
-    readTestTurn: () => options.networkFailureAtSwitch ? { id: requestId, status: "failed", error: { message: "Fatal error: application network permission was revoked" }, completedAt: Math.floor(Date.now() / 1000) } : null,
+    readTestTurn: () => (options.manualTurn && resumed) || switchTurnStarted ? {id: requestId, status: "completed"} : options.networkFailureAtSwitch ? { id: requestId, status: "failed", error: { message: "Fatal error: application network permission was revoked" }, completedAt: Math.floor(Date.now() / 1000) } : null,
     getTestOwners: () => owners,
   });
   try {
@@ -340,7 +341,28 @@ async function scenario(options: {
         assert.deepEqual(sent, []);
         return;
       }
-      assert.deepEqual(launches[0], ["codex", "resume", id, ...(options.launchMode?.split(" ") ?? []), ...(options.ordinary && !options.restoreOnly ? ["continue"] : [])]);
+      assert.deepEqual(launches[0], ["codex", "resume", id, ...(options.launchMode?.split(" ") ?? [])]);
+      if (options.ordinary) {
+        // Render a dim placeholder, exact live footer and cursor after the prompt.
+        resumed!.push(`\x1b[2J\x1b[1;1H› \x1b[2mAsk Codex to do anything\x1b[0m\x1b[2;1H${id}\x1b[1;3H`);
+        await until(async () => (await outcomeFiles()).some(name => name.endsWith("-startup_verified.json")));
+        if (options.draft) {
+          resumed!.push("\x1b[1;3Hmy draft\x1b[K");
+          await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        intervals.get(2000)!();
+        const shouldSend = !options.restoreOnly && !options.manualTurn && !options.draft;
+        if (shouldSend) {
+          await until(() => sent.length === 1);
+          switchTurnStarted = true;
+        }
+        intervals.get(2000)!();
+        await new Promise(resolve => setTimeout(resolve, 20));
+        assert.deepEqual(sent, shouldSend ? ["continue"] : []);
+        if (shouldSend) assert.ok(messages.some(message => message.includes("Observed a new or active turn")));
+        assert.ok(newlines.every(Boolean));
+        return;
+      }
       if (options.exitStartup) {
         events.end({terminal,execution:resumed,exitCode:1});
         assert.ok(messages.some(s => s.includes("exited with code 1")));
@@ -413,6 +435,8 @@ async function scenario(options: {
 }
 
 test("successful switch submits continue once for a goal-less Codex session", () => scenario({ordinary:true, expectContinuation:false}));
+test("switch continuation preserves a draft in the resumed terminal", () => scenario({ordinary:true, draft:true}));
+test("a manually started turn prevents duplicate switch continuation", () => scenario({ordinary:true, manualTurn:true}));
 test("goal preference does not gate an ordinary switched conversation", () => scenario({ordinary:true, disabledAtCapture:true, expectContinuation:false}));
 test("restoring an ordinary conversation without a successful switch sends no prompt", () => scenario({ordinary:true, restoreOnly:true, expectContinuation:false}));
 test("full bridge resumes the exact session and continues its interrupted goal once", () => scenario());

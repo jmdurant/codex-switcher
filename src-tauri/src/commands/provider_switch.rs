@@ -171,9 +171,53 @@ pub(super) async fn automatic_claude() -> Result<crate::auth::ProviderSwitchOutc
     let _guard = SWITCH_SEQUENCE_LOCK.lock().await;
     match tokio::task::spawn_blocking(claude::auto_switch_plan).await?? {
         claude::AutoSwitchPlan::Waiting(reason) => Ok(ProviderSwitchOutcome::Waiting(reason)),
+        claude::AutoSwitchPlan::Warning { source, reporter, window, reset } => {
+            #[cfg(target_os = "linux")]
+            {
+                let root = crate::auth::get_config_dir()?.join("claude-channel");
+                if send_claude_warning(&root, &source, &reporter, window, reset)? {
+                    return Ok(ProviderSwitchOutcome::Waiting("Sent a low-quota warning to the reporting Claude session.".into()));
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = (source, reporter, window, reset);
+            Ok(ProviderSwitchOutcome::Waiting("Claude quota is low and another login has headroom.".into()))
+        }
         claude::AutoSwitchPlan::Ready { source, target, reporter } =>
             coordinated(Provider::Claude, target, Some((source, reporter))).await.map(ProviderSwitchOutcome::Switched),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn send_claude_warning(root: &std::path::Path, source: &str, reporter: &str, window: &str, reset: i64) -> Result<bool> {
+    use std::os::unix::net::UnixDatagram;
+    ensure!(reporter.len() == 64 && reporter.bytes().all(|b| b.is_ascii_hexdigit()), "Invalid Claude reporter");
+    let endpoint = root.join(format!("{}.sock", &reporter[..32]));
+    let socket = UnixDatagram::unbound()?;
+    if let Err(error) = socket.connect(endpoint) {
+        return match error.kind() {
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => Ok(false),
+            _ => Err(error.into()),
+        };
+    }
+    socket.set_nonblocking(true)?;
+    let _lock = crate::auth::operation::lock_file(&root.join("delivery.lock"))?;
+    let ledger = root.join("sent.json");
+    let mut sent = claude::read_json(&ledger)?;
+    let claims = sent.as_object_mut().context("Invalid Claude warning ledger")?;
+    let now = chrono::Utc::now().timestamp();
+    claims.retain(|_, expires| expires.as_i64().is_some_and(|t| t > now));
+    let event = claude::hash(&format!("{reporter}:{source}:{window}:{reset}"));
+    if reset <= now || claims.contains_key(&event) { return Ok(false); }
+    claims.insert(event.clone(), reset.into());
+    claude::write_json(&ledger, &sent)?;
+    let packet = serde_json::to_vec(&serde_json::json!({"event_id":event,"window":window,"expires":reset.min(now+10)}))?;
+    if let Err(error) = socket.send(&packet) {
+        sent.as_object_mut().unwrap().remove(&event);
+        claude::write_json(&ledger, &sent)?;
+        return Err(error.into());
+    }
+    Ok(true)
 }
 
 async fn coordinated(provider: Provider, account_id: String, quota_source: Option<(String, Option<String>)>) -> Result<String> {
@@ -324,6 +368,26 @@ async fn coordinated(provider: Provider, account_id: String, quota_source: Optio
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn channel_warning_is_claimed_once_per_session_account_and_window() {
+        use std::os::unix::net::UnixDatagram;
+        let dir = tempfile::tempdir().unwrap();
+        let reporter = super::claude::hash("test-session");
+        let root = dir.path();
+        let reset = chrono::Utc::now().timestamp() + 60;
+        let send = |window| super::send_claude_warning(root, "source", &reporter, window, reset).unwrap();
+        assert!(!send("5h"));
+        let listener = UnixDatagram::bind(root.join(format!("{}.sock", &reporter[..32]))).unwrap();
+        assert!(send("5h"));
+        assert!(!send("5h"));
+        let mut buf = [0; 512];
+        let n = listener.recv(&mut buf).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&buf[..n]).unwrap();
+        assert_eq!(value["window"], "5h");
+        assert!(send("7d"));
+    }
+
     use super::*;
     #[test]
     fn closure_requires_one_exact_terminal_for_every_process() {

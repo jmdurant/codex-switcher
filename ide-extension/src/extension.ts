@@ -237,7 +237,13 @@ async function pollCapacityRetries(): Promise<void> {
 
 const activeExecutions = new Map<vscode.Terminal, ActiveExecution>();
 const terminalExecutions = new Map<vscode.Terminal, vscode.TerminalShellExecution>();
-const resumeAttempts = new Map<vscode.Terminal, { copyId?: string; sessionId?: string; startedAt: number; execution?: vscode.TerminalShellExecution; verified?: boolean; outcomeBase?: string }>();
+interface SwitchContinuation {
+  previousTurn: string | null;
+  checking: boolean;
+  sent: boolean;
+}
+
+const resumeAttempts = new Map<vscode.Terminal, { copyId?: string; sessionId?: string; startedAt: number; continuation?: SwitchContinuation; execution?: vscode.TerminalShellExecution; verified?: boolean; outcomeBase?: string }>();
 
 function warnAboutUnlinkedCodex(terminal: vscode.Terminal, processId: number): void {
   if (unlinkedCodexNotices.get(terminal) === processId) return;
@@ -867,12 +873,59 @@ async function waitUntilIdle(terminal: vscode.Terminal): Promise<void> {
   if (terminalExecutions.has(terminal)) throw new Error("Original terminal is still executing; refusing to send a shell command.");
 }
 
+function checkSwitchContinuations(): void {
+  for (const [terminal, attempt] of resumeAttempts) {
+    const pending = attempt.continuation;
+    if (!pending || pending.checking) continue;
+    const id = attempt.sessionId;
+    const active = activeExecutions.get(terminal);
+    const current = () => resumeAttempts.get(terminal) === attempt && enabled() && !stopped &&
+      Date.now() - attempt.startedAt < 60000 && activeExecutions.get(terminal) === active &&
+      active?.sessionId === id && active?.execution === attempt.execution;
+    if (!enabled() || stopped || Date.now() - attempt.startedAt >= 60000) {
+      delete attempt.continuation;
+      output.appendLine("Switch continuation ended without a confirmed new turn.");
+      continue;
+    }
+    if (!id || !active?.execution || !attempt.verified || !current()) continue;
+    pending.checking = true;
+    void (async () => {
+      const turn = await codexReader.latestTurn(id, active.cwd);
+      if (!current()) return;
+      if ((turn?.id ?? null) !== pending.previousTurn || turn?.status === "inProgress") {
+        delete attempt.continuation;
+        output.appendLine("Observed a new or active turn in the resumed Codex session.");
+        return;
+      }
+      if (pending.sent) return;
+      const screen = await readTerminalBuffer(terminal);
+      if (screen?.composer !== "empty" || (screen.footerId && screen.footerId !== id)) return;
+      const [goal, latest] = await Promise.all([
+        codexReader.readGoal(id, active.cwd), codexReader.latestTurn(id, active.cwd),
+      ]);
+      const finalScreen = await readTerminalBuffer(terminal);
+      if (!current() || goal !== null || (latest?.id ?? null) !== pending.previousTurn ||
+          latest?.status === "inProgress" || finalScreen?.composer !== "empty" ||
+          (finalScreen.footerId && finalScreen.footerId !== id)) return;
+      pending.sent = true;
+      terminal.sendText("continue", true);
+      output.appendLine("Submitted continue in the resumed Codex terminal.");
+    })().catch(error => output.appendLine(`Switch continuation check failed: ${String(error)}`))
+      .finally(() => { pending.checking = false; });
+  }
+}
+
 async function executeResume(terminal: vscode.Terminal, session: CapturedSession, outcomeBase?: string, copy?: { id: string; run: boolean }, continueCodex = false): Promise<void> {
   await waitUntilIdle(terminal);
-  let submitContinue = false;
+  let continuation: SwitchContinuation | undefined;
   if (session.tool === "codex" && session.sessionId && (cleanupDialogs() || continueCodex)) {
     const before = await within(codexReader.readGoal(session.sessionId, session.cwd), 4000);
-    submitContinue = continueCodex && before === null && enabled() && !stopped;
+    if (continueCodex && before === null && enabled() && !stopped) {
+      const turn = await within(codexReader.latestTurn(session.sessionId, session.cwd), 4000);
+      if (turn !== undefined && turn?.status !== "inProgress") {
+        continuation = { previousTurn: turn?.id ?? null, checking: false, sent: false };
+      } else output.appendLine("Skipped switch continuation because an idle turn history could not be verified.");
+    }
     if (cleanupDialogs()) cleanupLaunches.set(terminal, { sessionId: session.sessionId, fingerprint: before ? fingerprint(before) : undefined });
   }
   terminal.show(false);
@@ -884,7 +937,7 @@ async function executeResume(terminal: vscode.Terminal, session: CapturedSession
   if (launch) for (let i = 0; i < launch.args.length; i++) {
     if (launch.args[i] === "--cd" || launch.args[i] === "-C") launch.args[++i] = session.cwd;
   }
-  const invocation = resumeInvocation(session.tool, session.sessionId, session.yolo, launch, copy?.id, copy?.run, submitContinue);
+  const invocation = resumeInvocation(session.tool, session.sessionId, session.yolo, launch, copy?.id, copy?.run);
   const integrationDeadline = Date.now() + 5000;
   while (!terminal.shellIntegration && Date.now() < integrationDeadline) {
     await new Promise(resolve => setTimeout(resolve, 100));
@@ -892,7 +945,7 @@ async function executeResume(terminal: vscode.Terminal, session: CapturedSession
   if (!terminal.shellIntegration && !hasShellSafeArguments(invocation)) {
     throw new Error("Enable terminal shell integration to restore the captured launch options safely.");
   }
-  resumeAttempts.set(terminal, { copyId: copy?.id, sessionId: copy?.id ?? session.sessionId, startedAt: Date.now(), outcomeBase });
+  resumeAttempts.set(terminal, { continuation, copyId: copy?.id, sessionId: copy?.id ?? session.sessionId, startedAt: Date.now(), outcomeBase });
   await recordResumeOutcome(outcomeBase, "dispatched");
   if (terminal.shellIntegration) {
     terminal.shellIntegration.executeCommand(invocation.executable, invocation.args);
@@ -1184,7 +1237,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
   queueHeartbeat();
   void pollBridge().catch(error => output.appendLine(`Bridge check failed: ${String(error)}`));
-  heartbeatTimer = setInterval(queueHeartbeat, HEARTBEAT_INTERVAL_MS);
+  heartbeatTimer = setInterval(() => { queueHeartbeat(); checkSwitchContinuations(); }, HEARTBEAT_INTERVAL_MS);
   void refreshDiscovery();
   discoveryTimer = setInterval(() => void refreshDiscovery(), 5000);
   retryTimer = setInterval(() => { void pollCapacityRetries(); void pollNetworkGoalResumes(); }, 7000);

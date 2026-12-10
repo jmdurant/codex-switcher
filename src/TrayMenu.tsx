@@ -369,7 +369,7 @@ function TrayMenu() {
         <span className="text-sm font-semibold">AI Account Switcher</span>
         <button
           onClick={() => void handleAutoWarmupToggle()}
-          disabled={accounts.length === 0}
+          aria-pressed={autoWarmupAllEnabled}
           title={
             autoWarmupAllEnabled
               ? "Disable auto warm-up for all accounts"

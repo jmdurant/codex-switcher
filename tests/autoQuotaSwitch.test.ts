@@ -105,6 +105,19 @@ test("mismatched account usage is rejected", async () => {
 });
 
 const expiryPolicy = { useExpiringFiveHourQuota: true, leadMinutes: 60 };
+test("a quota event reads only the healthy active account and revalidates an exhausted one", async () => {
+  const accounts = [account("active", 50), account("best", 80)];
+  const inputs = source(accounts);
+  const reads: string[] = [];
+  const getUsage = inputs.getUsage;
+  inputs.getUsage = async id => { reads.push(id); return getUsage(id); };
+  assert.equal(await findAutoQuotaSwitch(inputs, excluded, expiryPolicy, "quota_event"), undefined);
+  assert.deepEqual(reads, ["active"]);
+  accounts[0] = account("active", 0);
+  reads.length = 0;
+  assert.equal((await findAutoQuotaSwitch(inputs, excluded, expiryPolicy, "quota_event"))?.to.id, "best");
+  assert.deepEqual(reads, ["active", "best", "active", "best"]);
+});
 function shortAccount(id: string, remaining = 80, minutes = 45, weeklyRemaining = 80) {
   const a = account(id, remaining, minutes / 60);
   a.plan_type = "plus";

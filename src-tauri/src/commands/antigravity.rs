@@ -9,6 +9,18 @@ use crate::auth::{
 };
 
 #[tauri::command]
+pub async fn warm_provider_account(
+    provider: crate::auth::provider_login::ProviderLogin,
+    account_id: String,
+) -> Result<(), String> {
+    use crate::auth::provider_login::ProviderLogin;
+    tokio::task::spawn_blocking(move || match provider {
+        ProviderLogin::Claude => crate::auth::claude::warm_account(&account_id),
+        ProviderLogin::Agy => crate::auth::antigravity::warm_agy_account(&account_id),
+    }).await.map_err(|error| error.to_string())?.map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
 pub async fn add_provider_account(
     app: tauri::AppHandle,
     provider: crate::auth::provider_login::ProviderLogin,

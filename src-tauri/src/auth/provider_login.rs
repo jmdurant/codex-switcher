@@ -373,6 +373,12 @@ fn add_isolated_agy() -> Result<()> {
 /// Run the CLI's quota command with a saved login on a private Secret Service bus.
 #[cfg(target_os = "linux")]
 pub(super) fn isolated_agy_quota(credential: &[u8]) -> Result<(super::antigravity_cli::AgyUsageInfo, Option<Vec<u8>>)> {
+    let (usage, refreshed, _) = isolated_agy_request(credential, false)?;
+    Ok((usage, refreshed))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn isolated_agy_request(credential: &[u8], warm: bool) -> Result<(super::antigravity_cli::AgyUsageInfo, Option<Vec<u8>>, Option<String>)> {
     use std::io::{Seek, Write};
     use std::process::Stdio;
     let folder = tempfile::tempdir()?;
@@ -384,27 +390,31 @@ pub(super) fn isolated_agy_quota(credential: &[u8]) -> Result<(super::antigravit
     command.args(["--", "/bin/sh", "-ec", r#"
         test -n "$DBUS_SESSION_BUS_ADDRESS" && test "$DBUS_SESSION_BUS_ADDRESS" != "$SWITCHER_PARENT_BUS"
         head -c 32 /dev/urandom | base64 | gnome-keyring-daemon --unlock --components=secrets >/dev/null
-        exec "$1" --agy-isolated-quota
+        exec "$1" "$2"
     "#, "agy-quota"])
         .arg(std::env::current_exe()?)
+        .arg(if warm { "--agy-isolated-warmup" } else { "--agy-isolated-quota" })
         .env("SWITCHER_PARENT_BUS", std::env::var_os("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default())
         .env("HOME", home).env("XDG_RUNTIME_DIR", home)
         .env("XDG_CONFIG_HOME", home.join("config")).env("XDG_CACHE_HOME", home.join("cache"))
         .env("XDG_DATA_HOME", home.join("data")).env("XDG_STATE_HOME", home.join("state"))
         .env("GNOME_KEYRING_CONTROL", home.join("keyring")).env("PATH", super::antigravity_cli::agy_path()?)
         .current_dir(home).stdin(Stdio::from(input));
-    let result = super::claude::run_command(&mut command, 30)?;
-    ensure!(result.status.success(), "Saved agy quota unavailable");
+    let result = super::claude::run_command(&mut command, if warm { 75 } else { 30 })?;
+    ensure!(result.status.success(), "Saved agy request failed. Check the login, Gemini quota and model availability.");
     let refreshed = match std::fs::read(home.join("refreshed-login")) {
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
-    Ok((serde_json::from_slice(&result.stdout)?, refreshed))
+    let error = if warm && home.join("warmup-error").try_exists()? {
+        Some(std::fs::read_to_string(home.join("warmup-error"))?)
+    } else { None };
+    Ok((serde_json::from_slice(&result.stdout)?, refreshed, error))
 }
 
 #[cfg(target_os = "linux")]
-pub fn print_isolated_agy_quota() -> Result<()> {
+pub fn print_isolated_agy_quota(warm: bool) -> Result<()> {
     use std::io::Read;
     let bus = std::env::var("DBUS_SESSION_BUS_ADDRESS")?;
     ensure!(!bus.is_empty() && bus != std::env::var("SWITCHER_PARENT_BUS")?, "A private bus is required");
@@ -417,6 +427,12 @@ pub fn print_isolated_agy_quota() -> Result<()> {
     collection.create_item("agy quota", std::collections::HashMap::from([("service", "gemini"), ("username", "antigravity")]),
         &credential, false, "text/plain")?;
     let report = super::antigravity_cli::query_usage()?;
+    if warm {
+        if let Err(error) = super::antigravity::check_agy_warmup_quota(&report)
+            .and_then(|()| super::antigravity_cli::warm_gemini_pool()) {
+            super::atomic::write_private(&std::env::current_dir()?.join("warmup-error"), error.to_string().as_bytes())?;
+        }
+    }
     let refreshed = super::antigravity_cli::read_credential()?;
     if refreshed != credential {
         super::atomic::write_private(&std::env::current_dir()?.join("refreshed-login"), &refreshed)?;

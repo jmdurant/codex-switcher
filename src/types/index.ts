@@ -16,6 +16,7 @@ export interface AccountInfo {
 }
 
 export interface AntigravityAccountInfo {
+  can_warm_inactive: boolean;
   id: string;
   name: string;
   email: string | null;
@@ -26,6 +27,7 @@ export interface AntigravityAccountInfo {
 }
 
 export interface ClaudeAccountInfo {
+  last_five_hour_reset: number | null;
   usage?: ClaudeUsage | null;
   id: string;
   name: string;

@@ -116,6 +116,7 @@ pub fn run() {
             commands::antigravity::auto_switch_agy_account,
             commands::antigravity::get_agy_usage,
             commands::antigravity::get_saved_agy_quota,
+            commands::antigravity::warm_provider_account,
             commands::claude::delete_claude_account,
             commands::claude::set_claude_usage_tracking,
             capture_current_antigravity_account,
@@ -139,6 +140,7 @@ pub fn run() {
             // Usage
             get_usage,
             log_auto_quota_event,
+            commands::auto_quota_log::read_codex_quota_signal,
             get_account_reset_credits,
             get_account_usage_stats,
             redeem_reset_credit,

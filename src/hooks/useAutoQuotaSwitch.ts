@@ -30,16 +30,21 @@ export function useAutoQuotaSwitch(options: Options) {
     };
     if (!options.enabled) { trace("disabled"); return; }
     let stopped = false;
-    const tick = async () => {
+    let lastCheck = 0;
+    let signalPending = false;
+    let nextTimerCheck = Date.now() + 30_000;
+    const tick = async (trigger: "timer" | "quota_event" = "timer") => {
       if (stopped) return;
       if (running.current) { trace("check_skipped", { reason: "already_running" }); return; }
       if (latest.current.busy) { trace("check_skipped", { reason: "app_busy", busyReason: latest.current.busyReason }); return; }
       if (Date.now() < retryAfter.current) { trace("check_skipped", { reason: "cooldown", retryAfter: retryAfter.current }); return; }
+      signalPending = false;
+      lastCheck = Date.now();
       running.current = true;
       const activeId = latest.current.accounts.find(a => a.is_active)?.id;
       const cancelled = () => stopped || !latest.current.enabled || latest.current.busy || latest.current.accounts.find(a => a.is_active)?.id !== activeId;
       try {
-        trace("check_started", { activeId, policy: options.policy });
+        trace("check_started", { activeId, trigger, policy: options.policy });
         setStatus("Checking quota…");
         const now = Date.now();
         for (const [id, expiry] of recent.current) if (expiry <= now) recent.current.delete(id);
@@ -52,7 +57,7 @@ export function useAutoQuotaSwitch(options: Options) {
           cancelled,
           trace,
           blocked: reason => { blockedReason = reason; },
-        }, new Set(recent.current.keys()), options.policy);
+        }, new Set(recent.current.keys()), options.policy, trigger);
         if (cancelled()) {
           trace("check_cancelled", { activeId, stopped, enabled: latest.current.enabled, busy: latest.current.busy,
             busyReason: latest.current.busyReason,
@@ -91,8 +96,36 @@ export function useAutoQuotaSwitch(options: Options) {
       }
     };
     void tick();
-    const timer = window.setInterval(() => void tick(), 30000);
-    return () => { stopped = true; window.clearInterval(timer); };
+    const timer = window.setInterval(() => {
+      nextTimerCheck = Date.now() + 30_000;
+      void tick();
+    }, 30_000);
+    let signalTimer: number | undefined;
+    let cursor: number | null = null;
+    const pollSignal = async () => {
+      let delay = 30_000;
+      try {
+        const signal: { cursor: number; changed: boolean } | null =
+          await invokeBackend("read_codex_quota_signal", { after: cursor });
+        if (stopped) return;
+        if (signal) {
+          cursor = signal.cursor;
+          delay = 3000;
+          signalPending ||= signal.changed;
+          if (signalPending && Date.now() - lastCheck >= 10_000 && nextTimerCheck - Date.now() > 3000 && !running.current &&
+              !latest.current.busy && Date.now() >= retryAfter.current) {
+            void tick("quota_event");
+          }
+        }
+      } catch { /* Older installations and unavailable diagnostics use the regular timer. */ }
+      if (!stopped) signalTimer = window.setTimeout(pollSignal, delay);
+    };
+    if (isTauriRuntime()) void pollSignal();
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+      window.clearTimeout(signalTimer);
+    };
   }, [options.enabled, options.policy.useExpiringFiveHourQuota, options.policy.leadMinutes]);
   return { switching, status };
 }

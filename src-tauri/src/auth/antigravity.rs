@@ -78,6 +78,7 @@ fn default_version() -> u32 {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AntigravityAccountInfo {
+    pub can_warm_inactive: bool,
     pub id: String,
     pub name: String,
     pub email: Option<String>,
@@ -98,6 +99,7 @@ impl AntigravityAccountInfo {
             email: account.email.clone(),
             is_active: active_id == Some(account.id.as_str()),
             agy_cli: account.agy_cli,
+            can_warm_inactive: account.agy_cli && cfg!(target_os = "linux"),
             legacy_cli_indicator: account.agy_cli,
             created_at: account.created_at,
             last_used_at: account.last_used_at,
@@ -518,10 +520,14 @@ fn store_quota(id: &str, usage: super::antigravity_cli::AgyUsageInfo) -> Result<
     Ok(report)
 }
 
+pub(crate) fn cached_agy_quota(id: &str) -> Result<Option<SavedAgyQuota>> {
+    Ok(fs::read(quota_path(id)?).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()))
+}
+
 pub fn saved_agy_quota(id: &str) -> Result<Option<SavedAgyQuota>> {
     let store = load_store()?;
     let account = store.accounts.iter().find(|a| a.id == id && a.agy_cli).context("Unknown agy account")?;
-    let cached: Option<SavedAgyQuota> = fs::read(quota_path(id)?).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    let cached = cached_agy_quota(id)?;
     #[cfg(target_os = "linux")]
     if store.active_agy_account_id.as_deref() != Some(id) && store.pending_agy_account_id.is_none()
         && cached.as_ref().is_none_or(|q| Utc::now() - q.reported_at >= chrono::Duration::minutes(1)) {
@@ -542,6 +548,50 @@ pub fn saved_agy_quota(id: &str) -> Result<Option<SavedAgyQuota>> {
         }
     }
     Ok(cached)
+}
+
+pub(super) fn check_agy_warmup_quota(usage: &super::antigravity_cli::AgyUsageInfo) -> Result<()> {
+    let group = usage.gemini.as_ref().context("Gemini quota unavailable")?;
+    let weekly = group.weekly.as_ref().context("Weekly Gemini quota unavailable")?;
+    let now = Utc::now();
+    anyhow::ensure!(weekly.remaining_percent > 0 && weekly.reset_at.as_ref().is_none_or(|date|
+        DateTime::parse_from_rfc3339(date).is_ok_and(|reset| reset > now)), "Waiting for weekly Gemini quota");
+    let (window, duration) = match &group.five_hour {
+        Some(short) => (short, chrono::Duration::hours(5)),
+        None => (weekly, chrono::Duration::weeks(1)),
+    };
+    anyhow::ensure!(window.remaining_percent == 100 && window.reset_at.as_ref().is_none_or(|date|
+        DateTime::parse_from_rfc3339(date).is_ok_and(|reset|
+            (reset.to_utc() - now - duration).num_seconds().abs() <= 300)), "Waiting for a fresh Gemini window");
+    Ok(())
+}
+
+pub fn warm_agy_account(id: &str) -> Result<()> {
+    use super::antigravity_cli as cli;
+    let _lock = lock_operations()?;
+    let mut store = load_store()?;
+    anyhow::ensure!(store.pending_agy_account_id.is_none(), "Finish the pending agy switch first");
+    let active = store.active_agy_account_id.as_deref() == Some(id);
+    let account = store.accounts.iter_mut().find(|a| a.id == id && a.agy_cli).context("Unknown agy login")?;
+    if active {
+        let (email, credential) = read_agy_login()?;
+        anyhow::ensure!(account.email.as_ref().is_some_and(|e| e.eq_ignore_ascii_case(&email)), "The live agy login changed");
+        check_agy_warmup_quota(&cli::read_usage(&credential)?)?;
+        return cli::warm_gemini_pool();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let credential = BASE64.decode(&account.credential_base64)?;
+        let (_, refreshed, error) = super::provider_login::isolated_agy_request(&credential, true)?;
+        if let Some(updated) = refreshed {
+            account.credential_base64 = BASE64.encode(updated);
+            save_store(&store)?;
+        }
+        if let Some(reason) = error { anyhow::bail!(reason); }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    anyhow::bail!("Select this agy login before warming it on this platform")
 }
 
 pub fn get_live_agy_usage() -> Result<super::antigravity_cli::AgyUsageInfo> {

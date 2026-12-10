@@ -130,3 +130,9 @@ test("subsequent Claude handoffs use the live copy and preserve its launch optio
   assert.equal(hasShellSafeArguments(invocation), true);
   assert.throws(() => resumeInvocation("claude", parent, undefined, launch, parent));
 });
+
+test("Claude handoff channel stays enabled on the resumed copy", () => {
+  const args = ["--mcp-config", "/tmp/channel config.json", "--dangerously-load-development-channels", "server:account_handoff"];
+  const launch = launchFromCommand('claude --mcp-config "/tmp/channel config.json" --dangerously-load-development-channels server:account_handoff');
+  assert.deepEqual(resumeInvocation("claude", "01991234-1234-7123-8123-123456789abc", undefined, launch).args.slice(2), args);
+});

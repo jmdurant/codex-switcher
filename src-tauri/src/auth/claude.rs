@@ -151,6 +151,7 @@ struct Store {
 
 #[derive(Serialize)]
 pub struct ClaudeAccountInfo {
+    pub last_five_hour_reset: Option<i64>,
     pub usage: Option<super::claude_usage::ClaudeUsage>,
     pub id: String,
     pub name: String,
@@ -448,6 +449,7 @@ pub fn state() -> Result<ClaudeState> {
         .accounts
         .iter()
         .map(|account| ClaudeAccountInfo {
+            last_five_hour_reset: account.login.identity().and_then(|id| super::claude_usage::last_five_hour_reset(&paths, &id).ok().flatten()),
             usage: super::claude_usage::read_usage_for_view(
                 &paths, account.login.identity().as_deref(),
                 current_identity != account.login.identity(),
@@ -559,6 +561,57 @@ fn upsert_login(store: &mut Store, live: Login, name: &str) -> String {
         });
         id
     }
+}
+
+pub(crate) fn warm_account(id: &str) -> Result<()> {
+    warm_account_at(ClaudePaths::current()?, id, &super::antigravity_cli::provider_executable("claude")?)
+}
+
+fn warm_account_at(paths: ClaudePaths, id: &str, executable: &Path) -> Result<()> {
+    let _guard = paths.lock()?;
+    if let Some(reason) = override_warning(&paths)? {
+        anyhow::bail!(reason);
+    }
+    anyhow::ensure!(!paths.data.join("pending-switch.json").try_exists()?, "Finish the pending Claude switch first");
+    let mut store = load_store(&paths)?;
+    let account = store.accounts.iter_mut().find(|a| a.id == id).context("Unknown Claude login")?;
+    account.login.validate()?;
+    let (_, live) = read_login(&paths)?;
+    let active = live.identity() == account.login.identity();
+    let scratch = tempfile::tempdir()?;
+    let directory = scratch.path().canonicalize()?;
+    let mut command = Command::new(executable);
+    command.env_remove("ANTHROPIC_DEFAULT_HAIKU_MODEL");
+    command.current_dir(&directory).stdin(std::process::Stdio::null()).args([
+        "--safe-mode", "--model", "haiku", "--tools", "", "--strict-mcp-config",
+        "--no-session-persistence", "--system-prompt", "Reply only OK.", "-p", "Hi",
+    ]);
+    let isolated = ClaudePaths::resolve(&directory,
+        Some(directory.to_str().context("Invalid temporary path")?), &directory)?;
+    if !active {
+        put_credentials(&isolated, &CredentialBackend::File, &json!({"claudeAiOauth":account.login.oauth}))?;
+        write_json(&isolated.metadata, &json!({"oauthAccount":account.login.account,"hasCompletedOnboarding":true}))?;
+        command.env("CLAUDE_CONFIG_DIR", &directory).env("CLAUDE_SECURESTORAGE_CONFIG_DIR", &directory);
+    }
+    let result = run_command(&mut command, 45);
+    if !active {
+        // Preserve rotated OAuth credentials even if the model request failed.
+        let (_, updated) = read_login(&isolated)?;
+        updated.validate()?;
+        anyhow::ensure!(updated.identity() == account.login.identity(), "Isolated Claude login changed");
+        if updated != account.login {
+            account.login = updated;
+            save_store(&paths, &store)?;
+        }
+        #[cfg(target_os = "macos")]
+        match security_framework::passwords::delete_generic_password(&isolated.keychain_service, &keychain_user()?) {
+            Ok(()) => {},
+            Err(error) if error.code() == -25300 => {},
+            Err(error) => return Err(error.into()),
+        }
+    }
+    anyhow::ensure!(result?.status.success(), "Claude Haiku warm-up failed. Check subscription login, quota and model access.");
+    Ok(())
 }
 
 pub(super) fn add_isolated_login(command: &mut Command) -> Result<()> {
@@ -695,6 +748,7 @@ fn agent_switch_at(paths: &ClaudePaths, store: &mut Store, account_id: &str, exp
 
 pub(crate) enum AutoSwitchPlan {
     Waiting(String),
+    Warning { source: String, reporter: String, window: &'static str, reset: i64 },
     Ready { source: String, target: String, reporter: Option<String> },
 }
 
@@ -724,8 +778,15 @@ fn select_auto_switch(paths: &ClaudePaths) -> Result<AutoSwitchPlan> {
     let Some((source, current_identity)) = current.and_then(|account| Some((account.id.clone(), account.login.identity()?))) else {
         return Ok(AutoSwitchPlan::Waiting("Capture the current Claude login before auto-switching.".into()));
     };
-    let Some(exhausted) = claude_usage::read_usage(paths, Some(&current_identity))?.filter(|u| u.exhausted()) else {
+    let Some(usage) = claude_usage::read_usage(paths, Some(&current_identity))?.filter(|u| !u.stale) else {
         return Ok(AutoSwitchPlan::Waiting("Waiting for Claude to report an exhausted quota window.".into()));
+    };
+    let low = [("5h", usage.five_hour.as_ref()), ("7d", usage.seven_day.as_ref())]
+        .into_iter().filter_map(|(name, window)| Some((name, window?)))
+        .filter(|(_, window)| window.used_percent >= 90.0)
+        .max_by(|a, b| a.1.used_percent.total_cmp(&b.1.used_percent));
+    let Some((window, low)) = low else {
+        return Ok(AutoSwitchPlan::Waiting("Waiting for Claude to report low quota.".into()));
     };
     let mut best = None;
     let now = Utc::now().timestamp_millis();
@@ -745,7 +806,13 @@ fn select_auto_switch(paths: &ClaudePaths) -> Result<AutoSwitchPlan> {
     let Some((target, _)) = best else {
         return Ok(AutoSwitchPlan::Waiting("No other Claude account has recent headroom in both quota windows.".into()));
     };
-    Ok(AutoSwitchPlan::Ready { source, target, reporter: exhausted.reporter })
+    if !usage.exhausted() {
+        return Ok(match usage.reporter {
+            Some(reporter) => AutoSwitchPlan::Warning { source, reporter, window, reset: low.resets_at },
+            None => AutoSwitchPlan::Waiting("Low Claude quota. Waiting for a reporting session.".into()),
+        });
+    }
+    Ok(AutoSwitchPlan::Ready { source, target, reporter: usage.reporter })
 }
 
 pub(crate) fn activate_auto_target(source: &str, target: &str) -> Result<()> {
@@ -1036,6 +1103,27 @@ mod tests {
         (dir, paths, store)
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn warm_saved_claude_login_preserves_live_login_and_saves_rotated_token() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, paths, original) = fixture();
+        let stub = dir.path().join("claude");
+        fs::write(&stub, r#"#!/bin/sh
+set -eu
+case " $* " in *" --model haiku "*) ;; *) exit 2 ;; esac
+cd "$CLAUDE_CONFIG_DIR"
+test "$PWD" = "$CLAUDE_SECURESTORAGE_CONFIG_DIR"
+sed -i 's/"accessToken":[ ]*"b"/"accessToken":"renewed"/' .credentials.json
+"#).unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
+        warm_account_at(paths.clone(), "b", &stub).unwrap();
+        assert!(read_login(&paths).unwrap().1 == original.accounts[0].login);
+        let saved = load_store(&paths).unwrap();
+        assert_eq!(saved.selected, original.selected);
+        assert_eq!(saved.accounts[1].login.oauth["accessToken"], "renewed");
+    }
+
     #[test]
     fn adding_another_login_preserves_the_live_login_and_selection() {
         let (_dir, paths, _) = fixture();
@@ -1119,6 +1207,16 @@ mod tests {
                 "seven_day": {"used_percent": 10, "resets_at": now + 900}
             }})).unwrap();
         };
+        write_usage("b:org", now, 20);
+        let source_file = paths.data.join("usage").join(format!("{}.json", hash("a:org")));
+        for (used, alt_time, warn) in [(89, now, false), (90, now - 301, false), (90, now, true)] {
+            write_usage("a:org", now, used);
+            write_usage("b:org", alt_time, 20);
+            let mut record = read_json(&source_file).unwrap();
+            record["usage"]["reporter"] = json!(hash("session"));
+            write_json(&source_file, &record).unwrap();
+            assert_eq!(matches!(select_auto_switch(&paths).unwrap(), AutoSwitchPlan::Warning { window: "5h", .. }), warn);
+        }
         write_usage("a:org", now, 100);
         write_usage("b:org", now - 301, 20);
         assert!(matches!(select_auto_switch(&paths).unwrap(), AutoSwitchPlan::Waiting(_)));

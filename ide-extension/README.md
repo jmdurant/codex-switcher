@@ -237,7 +237,7 @@ need manual dismissal. This cleanup has automated integration coverage; its
 Escape behavior still needs a live check against the installed CLI.
 
 - After a successful Codex account switch, a captured conversation with no goal
-  receives one `continue` prompt through `codex resume <session-id> continue`.
+  reopens in its own terminal. For up to one minute the companion checks for an empty Codex composer and unchanged turn history before submitting `continue` once. It logs when it observes a new turn.
   The extension checks for a goal at capture and again before relaunch. Restoring
   a terminal after a failed switch reopens the ordinary conversation without a prompt.
 - Capture only goals that are `active` or `usageLimited`, with remaining budget.

@@ -1,3 +1,5 @@
+import { ProviderWarmup } from "./ProviderWarmup";
+import { claudeWarmupWindow } from "../lib/providerWarmup";
 import { claudeWindowRemaining } from "../lib/claudeQuota";
 import { ProviderSwitchDialog } from "./ProviderSwitchDialog";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -126,6 +128,9 @@ export function ClaudeAccounts({ autoEnabled, onAutoStatus }: {
 
   const button = "rounded-lg border border-gray-300 px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-100 disabled:opacity-50 dark:border-gray-700 dark:text-gray-200 dark:hover:bg-gray-800";
   const currentAccount = state?.accounts.find(account => account.matches_login);
+  const warmup = (account: NonNullable<typeof currentAccount>) => <ProviderWarmup key={account.id} provider="claude" id={account.id}
+    disabled={busy || auto.checking || account.needs_login || !!state?.warning || !state?.usage_tracking_enabled}
+    getWindow={() => claudeWarmupWindow(account.usage, account.last_five_hour_reset)} />;
   const removeControls = (id: string) => <>
           <button className={button} disabled={busy || auto.checking} onClick={() => {
             if (removeId !== id) { setRemoveId(id); return; }
@@ -159,6 +164,7 @@ export function ClaudeAccounts({ autoEnabled, onAutoStatus }: {
           <button className={button} onClick={() => void openExternalUrl("https://claude.ai/settings/usage").catch((e) => setError(message(e)))}>Open Claude usage</button>
         </div>
       </div>
+      {currentAccount && warmup(currentAccount)}
       {state?.usage ? <ClaudeUsageView usage={state.usage} /> : <p className="text-sm text-gray-500">
         {loading ? "Checking Claude Code…" : state?.usage_tracking_enabled ? "Waiting for Claude Code to report its 5-hour and weekly limits after a response." : "Enable usage tracking to collect limits reported by Claude Code. Your existing status line is preserved."}
       </p>}
@@ -176,6 +182,7 @@ export function ClaudeAccounts({ autoEnabled, onAutoStatus }: {
             {account.is_selected && <span className="text-xs text-emerald-600 dark:text-emerald-400">Selected</span>}
           </div>
           <p className="mt-1 text-xs text-gray-500">{[account.email, account.plan].filter(Boolean).join(" · ")}</p>
+          {warmup(account)}
           {account.needs_login && <p className="mt-1 text-xs text-amber-600">Sign in and capture again to renew this login.</p>}
         </div>
         <div className="flex gap-2">
