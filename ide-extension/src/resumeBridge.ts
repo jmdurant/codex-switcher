@@ -1,7 +1,7 @@
 import { RESUME_TOOLS, type ResumeLaunch, type ResumeTool } from "./session";
 import { SESSION_ID, type GoalCapture } from "./goal";
 
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 export const REQUEST_MAX_AGE_MS = 5 * 60000;
 import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";

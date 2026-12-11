@@ -889,7 +889,7 @@ function App() {
     }
     try {
       const switched = await handleSwitch(accountId, true);
-      if (switched) showWarmupToast("Switched account after force closing Codex.");
+      if (switched) showWarmupToast("Shared login switched; captured IDE sessions were sent resume requests.");
     } finally {
       setPendingTraySwitchAccountId(null);
     }
@@ -1371,7 +1371,7 @@ function App() {
     [accounts, pendingTraySwitchAccountId]
   );
   const forceCloseConfirmLabel = pendingTraySwitchAccount
-    ? "Force close and switch account"
+    ? "Switch shared login"
     : "Force close running Codex processes";
 
   const sortedOtherAccounts = useMemo(() => {
@@ -2351,27 +2351,27 @@ function App() {
           <div className="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-2xl w-full max-w-md mx-4 shadow-xl">
             <div className="p-5 border-b border-gray-100 dark:border-gray-800">
               <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">
-                Force close running Codex processes?
+                {pendingTraySwitchAccount ? "Switch the shared Codex login?" : "Force close running Codex processes?"}
               </h2>
             </div>
             <div className="p-5 space-y-3">
               <p className="text-sm text-gray-600 dark:text-gray-300">
-                This will force close {processInfo?.count ?? 0} Codex process
-                {(processInfo?.count ?? 0) === 1 ? "" : "es"} that currently
-                block account switching.
+                {pendingTraySwitchAccount
+                  ? "All clients using the same Codex daemon will share the new login. Only captured, saved IDE conversations will be stopped and resumed. Other sessions stay running."
+                  : `This will force close ${processInfo?.count ?? 0} running Codex processes.`}
               </p>
               {pendingTraySwitchAccount && (
                 <p className="text-sm text-gray-600 dark:text-gray-300">
-                  After closing Codex, AI Account Switcher will switch to{" "}
+                  AI Account Switcher will switch to{" "}
                   <span className="font-medium text-gray-900 dark:text-gray-100">
                     {pendingTraySwitchAccount.name}
                   </span>
                   .
                 </p>
               )}
-              <p className="text-sm text-red-600 dark:text-red-300">
+              {!pendingTraySwitchAccount && <p className="text-sm text-red-600 dark:text-red-300">
                 Unsaved Codex work may be lost.
-              </p>
+              </p>}
             </div>
             <div className="flex justify-end gap-3 p-5 border-t border-gray-100 dark:border-gray-800">
               <button

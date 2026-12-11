@@ -15,7 +15,7 @@ const compiled = await build({
   platform: "node", format: "cjs", external: ["vscode"],
   plugins: [{ name: "mock-codex-reader", setup(builder) {
     builder.onResolve({ filter: /codexRpc$/ }, () => ({ path: "reader", namespace: "test" }));
-    builder.onLoad({ filter: /.*/, namespace: "test" }, () => ({ contents: `export class CodexReader { async latestTurn() { return globalThis.readTestTurn?.() ?? null; } async interactiveSession() { return { cwd: globalThis.testSessionCwd }; } async isInteractiveSession() { return globalThis.verifyTestSession ? globalThis.verifyTestSession() : true; } async readGoal(id, cwd) { return globalThis.readTestGoal(id, cwd); } dispose() {} }` }));
+    builder.onLoad({ filter: /.*/, namespace: "test" }, () => ({ contents: `export class CodexReader { async isResumableSession() { return globalThis.resumableTestSession !== false; } async latestTurn() { return globalThis.readTestTurn?.() ?? null; } async interactiveSession() { return { cwd: globalThis.testSessionCwd }; } async isInteractiveSession() { return globalThis.verifyTestSession ? globalThis.verifyTestSession() : true; } async readGoal(id, cwd) { return globalThis.readTestGoal(id, cwd); } dispose() {} }` }));
     builder.onResolve({ filter: /sessionDiscovery$/ }, () => ({ path: "discovery", namespace: "discovery-test" }));
     builder.onLoad({ filter: /.*/, namespace: "discovery-test" }, () => ({ contents: `
       export { ownerForTerminal } from ${JSON.stringify(path.resolve("src/sessionDiscovery.ts"))};
@@ -189,6 +189,7 @@ function execution(command: string) {
 async function scenario(options: {
   provider?: "agy" | "claude";
   quotaCopy?: "reporter" | "other"; providerAuto?: boolean;
+  unpersisted?: boolean;
   unresolved?: boolean; unsupported?: boolean; retryWrite?: boolean; repurposed?: boolean; interruptedBatch?: boolean; updatePromptAtReady?: boolean;
   launchMode?: string; expectedYolo?: boolean;
   capturedStatus?: string; readyText?: string; phase?: string; disableBeforeReady?: boolean; disabledAtCapture?: boolean;
@@ -257,6 +258,7 @@ async function scenario(options: {
     setInterval: (fn: () => void, ms: number) => { intervals.set(ms, fn); return ms; },
     clearInterval: (ms: number) => intervals.delete(ms),
     testSessionCwd: root,
+    resumableTestSession: !options.unpersisted,
     readTestGoal: (threadId: string) => { if (options.goalUnavailable) throw new Error("goal API unavailable"); return goalCleared || options.ordinary ? null : ({ threadId, objective: "Finish existing task", status, tokenBudget: 10000, tokensUsed: 100, createdAt: 1, ...goalChanges }); },
     readTestTurn: () => (options.manualTurn && resumed) || switchTurnStarted ? {id: requestId, status: "completed"} : options.networkFailureAtSwitch ? { id: requestId, status: "failed", error: { message: "Fatal error: application network permission was revoked" }, completedAt: Math.floor(Date.now() / 1000) } : null,
     getTestOwners: () => owners,
@@ -275,7 +277,7 @@ async function scenario(options: {
     const bridge = path.join(root, ".codex-switcher", "ide-bridge");
     const requestPath = path.join(bridge, "requests", `${requestId}.json`);
     await fs.mkdir(path.dirname(requestPath), { recursive: true });
-    const request = { version: 2, requestId, tool: options.provider ?? "codex", phase: "prepare", createdAtMs: Date.now() };
+    const request = { version: 3, requestId, tool: options.provider ?? "codex", phase: "prepare", createdAtMs: Date.now() };
     const responsesDir = path.join(bridge, "responses");
     if (options.retryWrite) await fs.writeFile(responsesDir, "temporarily unavailable");
     await fs.writeFile(requestPath, JSON.stringify(request));
@@ -288,6 +290,12 @@ async function scenario(options: {
     await until(async () => (await fs.readdir(responsesDir).catch(() => [])).some(name => name.endsWith(".json")));
     const responseFile = (await fs.readdir(responsesDir)).find(name => name.endsWith(".json"))!;
     const response = JSON.parse(await fs.readFile(path.join(responsesDir, responseFile), "utf8"));
+    if (options.unpersisted) {
+      assert.equal(response.capturedSessions, 0);
+      assert.match(response.diagnostics[0], /not saved and resumable/);
+      assert.equal(launches.length, 0);
+      return;
+    }
     if (options.unresolved || options.unsupported) {
       assert.equal(response.capturedSessions, 0);
       assert.match(response.diagnostics[0], options.unsupported ? /unsupported/ : /conversation ID unknown/);
@@ -501,3 +509,5 @@ for (const policy of ["off","ask"] as const) {
   test("update picker honors " + policy, () => scenario({policy, updatePromptAtReady: true}));
   test("stale goal cleanup honors " + policy, () => scenario({policy, readyText:fullDialog, clearAtReady:true}));
 }
+
+test("an unsaved Codex conversation never authorizes terminal interruption", () => scenario({unpersisted:true}));

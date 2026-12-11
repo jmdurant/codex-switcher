@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 // v2 requires exact session binding and preserved launch options. Older hosts
 // must reload the updated companion before they can authorize interruption.
-const PROTOCOL_VERSION: u8 = 2;
+const PROTOCOL_VERSION: u8 = 3;
 const CLIENT_MAX_AGE_MS: u64 = 6_000;
 // The extension may need to enumerate Codex threads to bind a running Linux
 // terminal to its exact session before it can safely capture that terminal.

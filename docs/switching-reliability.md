@@ -100,3 +100,18 @@ verification. The daemon is not started or stopped by the handoff.
 Externally managed daemon authentication needs the switcher connection available
 for refresh requests. Closing that connection or using an unsupported Codex
 runtime can require activation again; these failures are reported explicitly.
+
+## Shared-login switching (app 0.2.22 / companion 0.2.46)
+
+A Codex switch changes the login shared by clients of the same runtime. It only
+stops captured IDE processes; uncaptured terminals and desktop sessions remain
+running and may need to retry their current request. Zero captured sessions no
+longer blocks the login handoff. The explicit Force close action remains separate.
+
+Capture refreshes a terminal's identity from its live footer or a fresh status
+request and requires an existing rollout whose session metadata matches the ID.
+Unsaved conversations stay running. Resume verifies the live footer or a fresh
+status response and records startup separately from command dispatch.
+
+Bridge protocol 3 excludes older companions from interruption authorization;
+reload editors after installing this version.

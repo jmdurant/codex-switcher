@@ -145,3 +145,16 @@ test("only the live footer below the Codex composer identifies a thread", async 
     assert.equal((await screen.snapshot()).footerId, undefined);
   } finally { screen.dispose(); }
 });
+
+ test("capture requires a new status response instead of reusing a cached identity", async () => {
+  const newer = "01991234-1234-7123-8123-123456789def";
+  let state = {...idle,statusId:id,statusRevision:1};
+  let requests = 0;
+  const result = await identifyAutomaticSession({valid:()=>true, read:async()=>state,
+    status:()=>{requests++;state={...state,composer:"status"};},
+    enter:()=>{state={...state,composer:"empty",statusId:newer,statusRevision:2};},
+    verify:async()=>true,wait:async()=>{},
+  }, true, true);
+  assert.equal(requests,1);
+  assert.equal(result,newer);
+});

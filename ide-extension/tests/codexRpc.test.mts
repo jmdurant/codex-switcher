@@ -39,7 +39,7 @@ test("reads an IDE terminal's loaded conversation from the existing Unix daemon"
     methods.push(q.method);
     if (q.method === "initialized") return;
     const result = q.method === "initialize" ? {} : { thread: {
-      id: q.params.threadId, cwd: root, source: "vscode", originator: "codex-tui", threadSource: "user", parentThreadId: null,
+      id: q.params.threadId, path: path.join(root, "rollout.jsonl"), cwd: root, source: "vscode", originator: "codex-tui", threadSource: "user", parentThreadId: null,
     } };
     socket.send(JSON.stringify({ method: "thread/status/changed", params: {} }));
     socket.send(JSON.stringify({ id: q.id, result }));
@@ -53,8 +53,13 @@ test("reads an IDE terminal's loaded conversation from the existing Unix daemon"
     await fs.symlink(root, alias, process.platform === "win32" ? "junction" : "dir");
     assert.equal(await reader.isInteractiveSession(id, alias), true, "a symlink to the same workspace is valid");
     await assert.rejects(reader.isInteractiveSession(id, "/wrong-workspace"), /workspace/);
+    await assert.rejects(reader.isResumableSession(id, root), /ENOENT/);
+    await fs.writeFile(path.join(root, "rollout.jsonl"), JSON.stringify({type:"session_meta",payload:{id}}) + "\n");
+    assert.equal(await reader.isResumableSession(id, root), true);
+    await fs.writeFile(path.join(root, "rollout.jsonl"), JSON.stringify({type:"session_meta",payload:{id:"different-thread"}}) + "\n");
+    assert.equal(await reader.isResumableSession(id, root), false);
     assert.equal(launched, false);
-    assert.deepEqual(methods, ["initialize", "initialized", "thread/read", "thread/read", "thread/read"]);
+    assert.deepEqual(methods, ["initialize", "initialized", "thread/read", "thread/read", "thread/read", "thread/read", "thread/read", "thread/read"]);
   } finally {
     reader.dispose();
     for (const socket of sockets.clients) socket.terminate();

@@ -152,12 +152,25 @@ pub(crate) async fn kill_captured_codex_processes(terminals: Vec<u32>) -> Result
         .await.map_err(|e|e.to_string())?
 }
 
-fn kill_codex_processes_scoped(terminals: Option<&[u32]>) -> Result<KillCodexProcessesResult, String> {
+fn captured_process_roots(pids: Vec<u32>, mut covered: impl FnMut(u32) -> Result<bool, String>) -> Result<Vec<u32>, String> {
+    let mut roots = Vec::new();
+    for pid in pids { if covered(pid)? { roots.push(pid); } }
+    Ok(roots)
+}
+
+pub(crate) async fn captured_codex_still_running(terminals: &[u32]) -> Result<bool, String> {
     let (pids, _) = find_codex_processes().map_err(|e| e.to_string())?;
+    for pid in pids {
+        if captured_terminals_cover(&[pid], terminals)? { return Ok(true); }
+    }
+    Ok(false)
+}
+
+fn kill_codex_processes_scoped(terminals: Option<&[u32]>) -> Result<KillCodexProcessesResult, String> {
+    let (mut pids, _) = find_codex_processes().map_err(|e| e.to_string())?;
     if let Some(terminals) = terminals {
-        if !captured_terminals_cover(&pids, terminals)? {
-            return Err("Some running Codex sessions are not captured by the companion extension. No processes were stopped.".into());
-        }
+        // Account auth is shared, but interruption is limited to captured IDE roots.
+        pids = captured_process_roots(pids, |pid| captured_terminals_cover(&[pid], terminals))?;
     }
     let targeted_count = pids.len();
     let mut killed_pids = Vec::new();
@@ -912,6 +925,14 @@ fn is_ide_plugin_process(command: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::captured_process_roots;
+    #[test]
+    fn scoped_switch_leaves_uncaptured_processes_running() {
+        assert_eq!(captured_process_roots(vec![10,20,30], |pid| Ok(pid == 20)).unwrap(), vec![20]);
+        assert!(captured_process_roots(vec![10], |_| Ok(false)).unwrap().is_empty());
+        assert!(captured_process_roots(vec![10,20], |pid| if pid == 20 {Err("ancestry unavailable".into())} else {Ok(true)}).is_err());
+    }
+
     #[test]
     fn agent_interruption_requires_each_process_to_belong_to_a_captured_terminal() {
         let parents=std::collections::HashMap::from([(10,1),(20,10),(30,20),(40,1),(50,51),(51,50)]);

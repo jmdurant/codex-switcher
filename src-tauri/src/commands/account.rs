@@ -150,7 +150,7 @@ async fn switch_account_inner(account_id: &str, expected_active: Option<&str>, p
         .position(|account| account.id == account_id)
         .ok_or_else(|| format!("Account not found: {account_id}"))?;
 
-    ensure_codex_not_running()?;
+    // The coordinator stops captured terminals only; other clients share the login.
     if protect_live_login {
         let live = super::current_login::read_live_account().map_err(|e| e.to_string())?
             .ok_or("Codex was signed out during switch preparation; automatic activation was cancelled")?;
@@ -214,7 +214,7 @@ pub(crate) async fn coordinated_switch(
     require_capture: bool,
     reopen_ide: bool,
 ) -> Result<SwitchResumeResult, String> {
-    use super::{check_codex_processes, complete_ide_resume_internal, prepare_ide_resume};
+    use super::{check_codex_processes, prepare_ide_resume};
     let _process_guard = crate::auth::operation::lock_file(&crate::auth::get_config_dir()
         .map_err(|e| e.to_string())?.join("switch-sequence.lock")).map_err(|e| e.to_string())?;
     {
@@ -232,30 +232,26 @@ pub(crate) async fn coordinated_switch(
     let running = check_codex_processes().await?;
     if require_capture { crate::mcp::check_switch_policy(account_id,!running.can_switch)?; }
     let preparation = if running.can_switch { None } else { Some(prepare_ide_resume("codex".into()).await?) };
-    if !running.can_switch && preparation.as_ref().is_none_or(|p| p.captured_sessions == 0) {
-        if let Some(id) = preparation.and_then(|p| p.request_id) { let _ = complete_ide_resume_internal(&id, false, reopen_ide).await; }
-        return Err("No supported IDE session was captured. Update the companion extension and reload the editor, then run /status or use Link Codex Session in each Codex terminal before retrying.".into());
-    }
     let mut stopped_captured_processes = false;
     let result = async {
-        if !running.can_switch {
+        if preparation.as_ref().is_some_and(|p| p.captured_sessions > 0) {
             if load_accounts().map_err(|e| e.to_string())?.active_account_id != store.active_account_id {
                 return Err("Active account changed during capture; no sessions were stopped.".into());
             }
             if require_capture { crate::mcp::check_switch_policy(account_id,true)?; }
             let id = preparation.as_ref().and_then(|p|p.request_id.as_deref()).ok_or("Missing resume capture")?;
-            let terminals = super::ide_bridge::captured_terminal_sessions(id, "codex").map_err(|e|e.to_string())?.into_iter().map(|(pid, _)| pid).collect();
-            let killed = super::process::kill_captured_codex_processes(terminals).await?;
+            let terminals = super::ide_bridge::captured_terminal_sessions(id, "codex").map_err(|e|e.to_string())?.into_iter().map(|(pid, _)| pid).collect::<Vec<_>>();
+            let killed = super::process::kill_captured_codex_processes(terminals.clone()).await?;
             stopped_captured_processes = !killed.killed_pids.is_empty();
             if !killed.failed_pids.is_empty() { return Err("Some Codex processes could not be stopped".into()); }
             let mut stopped = false;
             for _ in 0..20 {
-                if check_codex_processes().await?.can_switch { stopped = true; break; }
+                if !super::process::captured_codex_still_running(&terminals).await? { stopped = true; break; }
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
             if !stopped { return Err("Codex is still running after the close attempt; account was not changed".into()); }
         }
-        // Check again, rather than force past a process started during preparation.
+        // Uncaptured clients remain running and share the runtime login handoff.
         if require_capture { crate::mcp::check_switch_policy(account_id,false)?; }
         switch_account_inner(account_id, store.active_account_id.as_deref(), expected_active.is_some()).await
     }.await;
@@ -277,9 +273,11 @@ pub(crate) async fn coordinated_switch(
     } else { error })?;
     if outcome.warning.is_none() {
         outcome.warning = if outcome.resume_requested_sessions > 0 {
-            Some("Account activated. Session resume was requested; startup is not yet verified.".into())
+            Some("Shared Codex login changed for all clients using this runtime. Only captured IDE sessions were restarted; their startup is not yet verified.".into())
         } else if !outcome.activation_verified {
             Some("Credentials saved. No running Codex daemon was available to verify; the next Codex launch will use this account.".into())
+        } else if !running.can_switch {
+            Some("Shared Codex login changed. Uncaptured sessions were left running; retry their requests if needed.".into())
         } else { None };
     }
     Ok(outcome)

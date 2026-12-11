@@ -13,14 +13,14 @@ export interface AutomaticSessionTerminal {
 }
 
 /** Use only newly observed /status output; old scrollback never establishes identity. */
-export async function identifyAutomaticSession(terminal: AutomaticSessionTerminal, requestStatus = false): Promise<string | undefined> {
+export async function identifyAutomaticSession(terminal: AutomaticSessionTerminal, requestStatus = false, requireFresh = false): Promise<string | undefined> {
   const defer = (reason: string) => { terminal.diagnostic?.(reason); return undefined; };
   if (!terminal.valid()) return;
   const before = await terminal.read();
   if (!terminal.valid()) return;
   if (!before) return defer("no_live_output");
   // A user-requested status response in this live output stream is exact evidence too.
-  if (before.statusId && await terminal.verify(before.statusId) && terminal.valid()) return before.statusId;
+  if (!requireFresh && before.statusId && await terminal.verify(before.statusId) && terminal.valid()) return before.statusId;
   if (!requestStatus) return;
   if (before.composer !== "empty") return defer(before.composerReason ?? "composer_not_empty");
   await terminal.wait(150);

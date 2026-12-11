@@ -150,6 +150,19 @@ export class CodexReader {
     const thread = await this.readThread(threadId, cwd);
     return interactiveTerminalThread(thread);
   }
+  /** Require a persisted rollout owned by this exact thread before interruption. */
+  async isResumableSession(threadId: string, cwd: string): Promise<boolean> {
+    const thread = await this.readThread(threadId, cwd);
+    if (!interactiveTerminalThread(thread) || typeof thread.path !== "string" || !path.isAbsolute(thread.path)) return false;
+    const file = await fs.open(thread.path, "r");
+    try {
+      const bytes = Buffer.alloc(65536);
+      const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
+      const first = bytes.subarray(0, bytesRead).toString("utf8").split("\n")[0];
+      const record = JSON.parse(first);
+      return record.type === "session_meta" && record.payload?.id === threadId;
+    } finally { await file.close(); }
+  }
   /** Only use after native process ancestry has tied this ID to a terminal. */
   async interactiveSession(threadId: string): Promise<{ cwd: string } | null> {
     const thread = await this.readThread(threadId);

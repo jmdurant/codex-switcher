@@ -243,7 +243,7 @@ interface SwitchContinuation {
   sent: boolean;
 }
 
-const resumeAttempts = new Map<vscode.Terminal, { copyId?: string; sessionId?: string; startedAt: number; continuation?: SwitchContinuation; execution?: vscode.TerminalShellExecution; verified?: boolean; outcomeBase?: string }>();
+const resumeAttempts = new Map<vscode.Terminal, { copyId?: string; sessionId?: string; startedAt: number; continuation?: SwitchContinuation; execution?: vscode.TerminalShellExecution; probed?: boolean; verified?: boolean; outcomeBase?: string }>();
 
 function warnAboutUnlinkedCodex(terminal: vscode.Terminal, processId: number): void {
   if (unlinkedCodexNotices.get(terminal) === processId) return;
@@ -254,12 +254,12 @@ function warnAboutUnlinkedCodex(terminal: vscode.Terminal, processId: number): v
   }, 5_000);
 }
 
-async function bindAutomatically(terminal: vscode.Terminal, active: ActiveExecution, diagnostic: boolean): Promise<void> {
-  const mayRequestStatus = () => vscode.workspace.getConfiguration("aiAccountSwitcherResume")
+async function bindAutomatically(terminal: vscode.Terminal, active: ActiveExecution, diagnostic: boolean, fresh = false): Promise<void> {
+  const mayRequestStatus = () => fresh || vscode.workspace.getConfiguration("aiAccountSwitcherResume")
     .get<boolean>("requestCodexStatus", false) && active.statusRequestedForPid !== active.codexProcessId;
   const requestStatus = mayRequestStatus();
   const pending = automaticBindings.get(terminal);
-  if (pending) return pending;
+  if (pending) { await pending; if (!fresh) return; }
   if (!diagnostic && Date.now() < (automaticBindingAfter.get(terminal) ?? 0)) return;
   automaticBindingAfter.set(terminal, Date.now() + 60_000);
   const valid = () => {
@@ -290,13 +290,18 @@ async function bindAutomatically(terminal: vscode.Terminal, active: ActiveExecut
       verify: id => codexReader.isInteractiveSession(id, active.cwd),
       wait: ms => new Promise(resolve => setTimeout(resolve, ms)),
       diagnostic: reason => { if (requestStatus || diagnostic) output.appendLine(`Automatic identification deferred for Codex PID ${active.codexProcessId}: ${reason}.`); },
-    }, requestStatus);
+    }, requestStatus, fresh);
     if (!valid()) return;
     if (id) {
       active.sessionId = id;
       active.discovered = false;
       output.appendLine(`Automatically linked Codex PID ${active.codexProcessId} to its verified /status session.`);
       queueHeartbeat();
+      const attempt = resumeAttempts.get(terminal);
+      if (attempt && !attempt.verified && attempt.sessionId === id) {
+        attempt.verified = true;
+        await recordResumeOutcome(attempt.outcomeBase, "startup_verified");
+      }
     } else if (!active.sessionId && (requestStatus || diagnostic)) {
       output.appendLine(`Automatic identification deferred for Codex PID ${active.codexProcessId}: a fresh empty prompt or verified status response is not available.`);
     }
@@ -611,6 +616,19 @@ function refreshDiscovery(diagnostic = false): Promise<void> {
         if (active?.codexProcessId === entry.processId && active.sessionId &&
             path.normalize(active.cwd) === path.normalize(entry.cwd)) {
           usedSessions.add(active.sessionId);
+          const attempt = resumeAttempts.get(terminal);
+          if (!footerId && attempt && !attempt.verified && !attempt.probed && Date.now() - attempt.startedAt < 60000 &&
+              (await readTerminalBuffer(terminal))?.composer === "empty") {
+            attempt.probed = true;
+            await bindAutomatically(terminal, active, true, true);
+          }
+          if (footerId === active.sessionId && attempt && !attempt.verified && attempt.sessionId === footerId &&
+              await codexReader.isInteractiveSession(footerId, active.cwd).catch(() => false)) {
+            if (activeExecutions.get(terminal) === active && (await readTerminalBuffer(terminal))?.footerId === footerId) {
+              attempt.verified = true;
+              await recordResumeOutcome(attempt.outcomeBase, "startup_verified");
+            }
+          }
           continue;
         }
         if (entry.sessionId && footerId && entry.sessionId !== footerId) continue;
@@ -787,6 +805,16 @@ async function captureRequest(request: BridgeRequest): Promise<void> {
   for (const [terminal, active] of activeExecutions) {
     if (active.tool !== request.tool) continue;
     if (active.launchError) { skipped(`Cannot capture ${terminal.name}: ${active.launchError}`); continue; }
+    if (active.tool === "codex" && active.codexProcessId) {
+      const screen = await readTerminalBuffer(terminal);
+      if (screen?.footerId && await codexReader.isInteractiveSession(screen.footerId, active.cwd).catch(() => false)) {
+        active.sessionId = screen.footerId;
+      } else {
+        active.sessionId = undefined;
+        await bindAutomatically(terminal, active, true, true);
+      }
+      if (activeExecutions.get(terminal) !== active) continue;
+    }
     const terminalPid = active.terminalProcessId ?? await terminal.processId;
     const sessionId = active.tool === "claude" && terminalPid
       ? await claudeSessionForTerminal(process.env.CLAUDE_CONFIG_DIR ?? path.join(os.homedir(), ".claude"), terminalPid, active.cwd) ?? active.sessionId
@@ -812,6 +840,11 @@ async function captureRequest(request: BridgeRequest): Promise<void> {
       skipped(`Cannot capture ${terminal.name}: conversation ID unknown. ${hint}`);
       continue;
     }
+    if (active.tool === "codex" && !await codexReader.isResumableSession(session.sessionId, session.cwd).catch(() => false)) {
+      skipped(`Cannot capture ${terminal.name}: the conversation is not saved and resumable yet. No interruption is authorized for this terminal.`);
+      continue;
+    }
+    if (activeExecutions.get(terminal) !== active || active.sessionId !== session.sessionId) continue;
     sessions.push(session);
     if (active.tool === "codex" && active.sessionId) {
       reads.push((async () => {
