@@ -86,6 +86,15 @@ async function capacityScenario(change: string) {
     module.exports.activate({ subscriptions: [], extensionPath: root });
     const ex = execution(change === "provider_notice" ? "agy" : change === "status_retry" ? "codex" : `codex resume ${id}`);
     events.start({ terminal, execution: ex, shellIntegration: terminal.shellIntegration });
+    if (change === "credits_dialog") {
+      ex.push("\x1b[2J\x1b[HYour workspace is out of credits. Ask your workspace owner to refill in order to continue.\r\nUsage limit reached\r\n1. Yes (y)\r\n› 2. No (default) (n)");
+      await until(() => sent.length > 0);
+      assert.deepEqual(sent, ["n"]);
+      ex.push("\x1b]0;Codex\x07");
+      await new Promise(resolve => setTimeout(resolve, 200));
+      assert.deepEqual(sent, ["n"], "one choice per displayed dialog");
+      return;
+    }
     if (change === "rule_commands") {
       vscode.window.activeTerminal = terminal;
       await events["aiAccountSwitcherResume.previewRecoveryRule"]();
@@ -512,3 +521,5 @@ for (const policy of ["off","ask"] as const) {
 }
 
 test("an unsaved Codex conversation never authorizes terminal interruption", () => scenario({unpersisted:true}));
+
+test("workspace credit dialog selects No once without submitting continue", () => capacityScenario("credits_dialog"));

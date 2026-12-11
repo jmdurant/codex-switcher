@@ -292,3 +292,8 @@ on success, timeout, or verification failure. It synchronizes PTY dimensions bef
 probing. Network permission revocation recovery also handles ordinary conversations:
 after 15 seconds, it rechecks the failed turn, absent goal, and unchanged idle prompt
 before sending `continue` once per failed turn through the existing retry ledger.
+
+Version 0.2.48 recognizes the workspace out-of-credits message together with the
+live Usage limit reached dialog and its `2. No (default) (n)` option. After a
+stable-screen check it sends the explicit `n` shortcut once, without Enter.
+Other confirmations and historical dialogs are not dismissed.

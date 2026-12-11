@@ -1,3 +1,4 @@
+import { workspaceCreditsDialog } from "./workspaceCredits.ts";
 import * as xterm from "@xterm/headless";
 import type { Terminal as XtermTerminal } from "@xterm/headless";
 import { SESSION_ID, sessionIdFromStatus } from "./goal.ts";
@@ -10,6 +11,7 @@ export interface TerminalSnapshot {
   footerId?: string;
   statusRevision: number;
   statusPanel?: boolean;
+  workspaceCreditsDialog?: boolean;
   statusTab?: "Overview" | "Configuration" | "Session";
 }
 
@@ -94,7 +96,7 @@ export class TerminalScreen {
       else composerReason = "visible_input_at_cursor";
     }
     if (/^\s*› \/status$/.test(prefix) && !suffix.trim()) composer = "status";
-    return {text, composer, composerReason, statusPanel, statusTab, footerId, statusId: this.statusId, statusRevision: this.statusRevision};
+    return {workspaceCreditsDialog: workspaceCreditsDialog(text, viewport.join("\n")), text, composer, composerReason, statusPanel, statusTab, footerId, statusId: this.statusId, statusRevision: this.statusRevision};
   }
   dispose(): void { void this.pending.then(() => this.terminal.dispose()); }
 }

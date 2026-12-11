@@ -353,6 +353,27 @@ function clearPendingGoal(terminal: vscode.Terminal): void {
   pendingGoals.delete(terminal);
 }
 
+const creditsChecks = new Set<vscode.Terminal>();
+const creditsDismissed = new Set<vscode.Terminal>();
+async function dismissWorkspaceCredits(terminal: vscode.Terminal, active: ActiveExecution): Promise<void> {
+  if (creditsChecks.has(terminal) || active.tool !== "codex" || !enabled() || stopped) return;
+  creditsChecks.add(terminal);
+  const valid = () => enabled() && !stopped && vscode.window.terminals.includes(terminal) && activeExecutions.get(terminal) === active;
+  try {
+    const before = await readTerminalBuffer(terminal);
+    if (!valid()) return;
+    if (!before?.workspaceCreditsDialog) { creditsDismissed.delete(terminal); return; }
+    if (creditsDismissed.has(terminal)) return;
+    await new Promise(resolve => setTimeout(resolve, 150));
+    const after = await readTerminalBuffer(terminal);
+    if (!valid() || !after?.workspaceCreditsDialog || after.text !== before.text) return;
+    creditsDismissed.add(terminal);
+    // The explicit shortcut chooses No even if the highlighted row changed.
+    terminal.sendText("n", false);
+    output.appendLine("Selected No on the workspace out-of-credits usage dialog.");
+  } finally { creditsChecks.delete(terminal); }
+}
+
 async function observeExecution(terminal: vscode.Terminal, active: ActiveExecution): Promise<void> {
   if (!active.execution) return;
   let tail = "";
@@ -371,6 +392,7 @@ async function observeExecution(terminal: vscode.Terminal, active: ActiveExecuti
         continue;
       }
       observeTerminalOutput(terminal, chunk);
+      void dismissWorkspaceCredits(terminal, active).catch(() => undefined);
       const revision = active.outputRevision = (active.outputRevision ?? 0) + 1;
       dialogCleaners.get(terminal)?.observe(chunk);
       active.retryPrompt?.observe(chunk);
@@ -1257,6 +1279,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     vscode.window.onDidCloseTerminal((terminal) => {
       automaticBindingAfter.delete(terminal);
+      creditsDismissed.delete(terminal);
       resumeAttempts.delete(terminal);
       retryPending.delete(terminal);
       networkResumePending.delete(terminal);
@@ -1281,7 +1304,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
   queueHeartbeat();
   void pollBridge().catch(error => output.appendLine(`Bridge check failed: ${String(error)}`));
-  heartbeatTimer = setInterval(() => { queueHeartbeat(); checkSwitchContinuations(); }, HEARTBEAT_INTERVAL_MS);
+  heartbeatTimer = setInterval(() => { queueHeartbeat(); checkSwitchContinuations(); for (const [terminal, active] of activeExecutions) void dismissWorkspaceCredits(terminal, active).catch(() => undefined); }, HEARTBEAT_INTERVAL_MS);
   void refreshDiscovery();
   discoveryTimer = setInterval(() => void refreshDiscovery(), 5000);
   retryTimer = setInterval(() => { void pollCapacityRetries(); void pollNetworkGoalResumes(); }, 7000);
