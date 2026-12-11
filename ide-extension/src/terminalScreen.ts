@@ -9,6 +9,7 @@ export interface TerminalSnapshot {
   statusId?: string;
   footerId?: string;
   statusRevision: number;
+  statusPanel?: boolean;
   statusTab?: "Overview" | "Configuration" | "Session";
 }
 
@@ -53,8 +54,9 @@ export class TerminalScreen {
     // the current viewport, with the panel title, footer, and selected tab.
     const viewport = lines.slice(-this.terminal.rows);
     let statusTab: TerminalSnapshot["statusTab"];
-    if (viewport.some(row => /^\s*>_ Session status\b/.test(row)) &&
-        viewport.some(row => /←\/→ tabs.*esc close/i.test(row))) {
+    const statusPanel = viewport.some(row => /Session status\b/.test(row)) &&
+        viewport.some(row => /tabs.*esc close/i.test(row));
+    if (statusPanel) {
       const index = viewport.findIndex(row => /^\s*Overview\s+Configuration\s+Session\s*$/.test(row));
       if (index >= 0) {
         const tabs = buffer.getLine(buffer.length - viewport.length + index);
@@ -92,7 +94,7 @@ export class TerminalScreen {
       else composerReason = "visible_input_at_cursor";
     }
     if (/^\s*› \/status$/.test(prefix) && !suffix.trim()) composer = "status";
-    return {text, composer, composerReason, statusTab, footerId, statusId: this.statusId, statusRevision: this.statusRevision};
+    return {text, composer, composerReason, statusPanel, statusTab, footerId, statusId: this.statusId, statusRevision: this.statusRevision};
   }
   dispose(): void { void this.pending.then(() => this.terminal.dispose()); }
 }

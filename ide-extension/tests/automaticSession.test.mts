@@ -158,3 +158,16 @@ test("only the live footer below the Codex composer identifies a thread", async 
   assert.equal(requests,1);
   assert.equal(result,newer);
 });
+
+ test("a timed-out probe closes its status panel but never dismisses an unrelated dialog", async () => {
+  for (const panel of [true, false]) {
+    let state: TerminalSnapshot = idle;
+    let closed = 0;
+    const result = await identifyAutomaticSession({valid:()=>true,read:async()=>state,
+      status:()=>{state=slash;},enter:()=>{state={...idle,composer:"other",statusPanel:panel};},
+      closePanel:()=>closed++,verify:async()=>true,wait:async()=>{},
+    }, true, true);
+    assert.equal(result,undefined);
+    assert.equal(closed,panel ? 1 : 0);
+  }
+});

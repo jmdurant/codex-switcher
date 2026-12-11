@@ -34,6 +34,7 @@ export async function identifyAutomaticSession(terminal: AutomaticSessionTermina
   const entered = await terminal.read();
   if (!terminal.valid() || entered?.composer !== "status") return defer("status_input_changed");
   terminal.enter();
+  try {
   let expectedTab: TerminalSnapshot["statusTab"] = "Overview";
   for (let attempt = 0; attempt < 20; attempt++) {
     await terminal.wait(150);
@@ -46,9 +47,17 @@ export async function identifyAutomaticSession(terminal: AutomaticSessionTermina
       continue;
     }
     if (response.statusRevision <= before.statusRevision || !response.statusId) continue;
-    if (expectedTab === "Session" && response.statusTab === "Session") terminal.closePanel?.();
+
     if (await terminal.verify(response.statusId) && terminal.valid()) return response.statusId;
     return defer("status_verification_failed");
   }
   return defer("no_fresh_status_response");
+  } finally {
+    // Close only a recognized status panel opened by this probe, including
+    // timeouts and verification errors. Never Escape a user's composer/dialog.
+    if (terminal.valid()) {
+      const last = await terminal.read();
+      if (terminal.valid() && (last?.statusPanel || last?.statusTab)) terminal.closePanel?.();
+    }
+  }
 }

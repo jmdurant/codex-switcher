@@ -13,7 +13,7 @@ export function overloaded(turn: RetryTurn | null): boolean {
 export function networkPermissionRevoked(turn: RetryTurn | null): boolean {
   return turn?.status === "failed" &&
     typeof turn.error?.message === "string" &&
-    /Fatal error: application network permission was revoked/i.test(turn.error.message);
+    /Fatal error:\s+application\s+network permission was revoked/i.test(turn.error.message);
 }
 
 /** A fresh, complete numbered goal dialog; later screen output invalidates it. */

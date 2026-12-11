@@ -286,3 +286,9 @@ Detection uses launch options from shell integration; configuration files and
 in-session permission changes are not inspected. Claude Code and `agy` capture
 supports standard interactive launches; custom launch environments should be
 reopened manually.
+
+Version 0.2.47 closes a recognized status panel opened by automatic identification
+on success, timeout, or verification failure. It synchronizes PTY dimensions before
+probing. Network permission revocation recovery also handles ordinary conversations:
+after 15 seconds, it rechecks the failed turn, absent goal, and unchanged idle prompt
+before sending `continue` once per failed turn through the existing retry ledger.

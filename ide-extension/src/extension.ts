@@ -68,7 +68,7 @@ let retryGeneration = 0;
 const retryNotified = new Map<string, string>();
 const retrySent = new Map<string, { turn: string; at: number; warned: boolean }>();
 const retryPending = new Map<vscode.Terminal, { turn: string; due: number; goal: string; generation: number }>();
-const networkResumePending = new Map<vscode.Terminal, { turn: string; due: number; goal: string; revision: number; action: "confirm" | "resume" }>();
+const networkResumePending = new Map<vscode.Terminal, { turn: string; due: number; goal: string; revision: number; action: "confirm" | "resume" | "continue" }>();
 const updatingSessions = new Set<string>();
 const updateChecks = new Set<vscode.Terminal>();
 const updateResumes = new Map<vscode.Terminal, { execution: vscode.TerminalShellExecution; session: CapturedSession }>();
@@ -109,26 +109,29 @@ async function pollNetworkGoalResumes(): Promise<void> {
       if (!valid()) return;
       // A transient network failure may mark the goal blocked while Codex is
       // already displaying the same Resume goal choice as for a paused goal.
-      const key = goal && ["paused", "blocked"].includes(goal.status) ? goalKey(goal) : undefined;
+      const key = goal === null && action === "resume" ? "ordinary-conversation"
+        : goal && ["paused", "blocked"].includes(goal.status) ? goalKey(goal) : undefined;
+      const recoveryAction = goal === null ? "continue" : action;
       if (!key) { networkResumePending.delete(terminal); continue; }
       if (turnMode(turn, "networkGoal") === "ask") {
-        ask(terminal, "networkGoal", turn.id, "Network interruption matched. Inspect this terminal to resume the goal.");
+        ask(terminal, "networkGoal", turn.id, "Network interruption matched. Inspect this terminal to continue the conversation.");
         continue;
       }
       let pending = networkResumePending.get(terminal);
-      if (!pending || pending.turn !== turn.id || pending.goal !== key || pending.revision !== prompt.revision || pending.action !== action) {
-        pending = { turn: turn.id, due: Date.now() + 15000, goal: key, revision: prompt.revision, action };
+      if (!pending || pending.turn !== turn.id || pending.goal !== key || pending.revision !== prompt.revision || pending.action !== recoveryAction) {
+        pending = { turn: turn.id, due: Date.now() + 15000, goal: key, revision: prompt.revision, action: recoveryAction };
         networkResumePending.set(terminal, pending);
-        output.appendLine(`Network goal ${action} scheduled in 15 seconds for ${session}.`);
+        output.appendLine(`Network recovery ${recoveryAction} scheduled in 15 seconds for ${session}.`);
       }
       if (Date.now() < pending.due) continue;
       const revision = prompt.revision;
       const latest = await codexReader.latestTurn(session, active.cwd);
       const currentGoal = await codexReader.readGoal(session, active.cwd);
       if (!valid() || prompt.revision !== revision || latest?.id !== pending.turn || turnMode(latest, "networkGoal") !== "automatic" ||
-          !currentGoal || !["paused", "blocked"].includes(currentGoal.status) || goalKey(currentGoal) !== pending.goal) { networkResumePending.delete(terminal); continue; }
+          (pending.goal === "ordinary-conversation" ? currentGoal !== null
+            : !currentGoal || !["paused", "blocked"].includes(currentGoal.status) || goalKey(currentGoal) !== pending.goal)) { networkResumePending.delete(terminal); continue; }
       const captured = pendingGoals.get(terminal);
-      if (captured && (!captured.goal || captured.goal.fingerprint !== fingerprint(currentGoal) ||
+      if (captured && currentGoal && (!captured.goal || captured.goal.fingerprint !== fingerprint(currentGoal) ||
           captured.goal.tokenBudget !== currentGoal.tokenBudget || currentGoal.tokensUsed < captured.goal.tokensUsed ||
           (currentGoal.tokenBudget !== null && currentGoal.tokensUsed >= currentGoal.tokenBudget))) {
         networkResumePending.delete(terminal); continue;
@@ -140,8 +143,8 @@ async function pollNetworkGoalResumes(): Promise<void> {
       explain(terminal, "Network goal recovery requested after verifying the failed turn and goal.");
       prompt.invalidate();
       clearPendingGoal(terminal);
-      terminal.sendText(action === "confirm" ? "" : "/goal resume", true);
-      output.appendLine(`${action === "confirm" ? "Selected Resume goal" : "Sent /goal resume at a fresh idle prompt"} after the network permission error for ${session}.`);
+      terminal.sendText(recoveryAction === "confirm" ? "" : recoveryAction === "continue" ? "continue" : "/goal resume", true);
+      output.appendLine(`${recoveryAction === "confirm" ? "Selected Resume goal" : recoveryAction === "continue" ? "Sent continue at a fresh idle prompt" : "Sent /goal resume at a fresh idle prompt"} after the network permission error for ${session}.`);
     } catch (error) {
       output.appendLine(`Network goal resume check failed for ${session}: ${String(error)}`);
     }
@@ -270,7 +273,7 @@ async function bindAutomatically(terminal: vscode.Terminal, active: ActiveExecut
     if (requestStatus || diagnostic) output.appendLine(`Checking session identification for Codex PID ${active.codexProcessId}.`);
     // Recover the current composer after missed startup output. A repaint
     // preserves existing input and does not open editor UI.
-    if (requestStatus && (await readTerminalBuffer(terminal))?.composer !== "empty" && valid()) {
+    if (requestStatus && valid()) {
       await redrawTerminal(active.codexProcessId!, valid, (columns, rows) => resizeTerminalBuffer(terminal, columns, rows)).catch(() => undefined);
       await new Promise(resolve => setTimeout(resolve, 150));
     }
