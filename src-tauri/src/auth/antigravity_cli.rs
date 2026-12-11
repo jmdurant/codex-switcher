@@ -122,13 +122,21 @@ impl AgyUsageInfo {
 }
 
 pub(super) fn read_usage(credential: &[u8]) -> Result<AgyUsageInfo> {
+    read_usage_with(credential, read_quota_credential, query_usage)
+}
+
+fn read_usage_with(
+    credential: &[u8],
+    mut read: impl FnMut() -> Result<Vec<u8>>,
+    query: impl FnOnce() -> Result<AgyUsageInfo>,
+) -> Result<AgyUsageInfo> {
     ensure!(
-        read_credential()? == credential,
+        read()? == credential,
         "The agy login changed before checking quota"
     );
-    let usage = query_usage()?;
+    let usage = query()?;
     ensure!(
-        read_credential()? == credential,
+        read()? == credential,
         "The agy login changed while checking quota"
     );
     Ok(usage)
@@ -201,6 +209,11 @@ pub(crate) use super::agy_linux::{
 
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) use super::antigravity::read_antigravity_credential as read_credential;
+
+#[cfg(target_os = "macos")]
+pub(crate) use super::antigravity_macos::read_quota_credential;
+#[cfg(not(target_os = "macos"))]
+pub(crate) use read_credential as read_quota_credential;
 
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn has_credential() -> Result<bool> {
@@ -397,6 +410,24 @@ pub(super) fn probe_identity() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_does_not_launch_cli_when_keychain_access_is_unavailable() {
+        let result = read_usage_with(b"login", || anyhow::bail!("approval required"),
+            || panic!("must not launch agy when Keychain access is blocked"));
+        assert!(result.unwrap_err().to_string().contains("approval required"));
+    }
+
+    #[test]
+    fn quota_rejects_a_login_changed_during_the_query() {
+        let mut reads = 0;
+        let result = read_usage_with(b"login", || {
+            reads += 1;
+            Ok(if reads == 1 { b"login".to_vec() } else { b"other".to_vec() })
+        }, || Ok(AgyUsageInfo { email: None, gemini: None, claude_and_gpt: None }));
+        assert!(result.unwrap_err().to_string().contains("changed while checking quota"));
+        assert_eq!(reads, 2);
+    }
 
     #[test]
     fn quota_is_bound_to_both_windows_of_the_selected_model_group() {

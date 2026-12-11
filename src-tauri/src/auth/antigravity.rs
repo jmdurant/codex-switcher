@@ -595,7 +595,7 @@ pub fn warm_agy_account(id: &str) -> Result<()> {
 }
 
 pub fn get_live_agy_usage() -> Result<super::antigravity_cli::AgyUsageInfo> {
-    use super::antigravity_cli::{probe_identity, read_credential, read_usage};
+    use super::antigravity_cli::{read_quota_credential as read_credential, read_usage};
     use sha2::{Digest, Sha256};
 
     static VERIFIED_EMAIL: Mutex<Option<([u8; 32], String)>> = Mutex::new(None);
@@ -612,7 +612,12 @@ pub fn get_live_agy_usage() -> Result<super::antigravity_cli::AgyUsageInfo> {
         if let Some((_, email)) = cache.as_ref().filter(|(known, _)| *known == fingerprint) {
             usage.email = Some(email.clone());
         } else {
-            let email = probe_identity().ok();
+            // A background quota refresh must not launch an interactive agy
+            // identity probe. On macOS, capture supplies the verified identity.
+            #[cfg(target_os = "macos")]
+            let email: Option<String> = None;
+            #[cfg(not(target_os = "macos"))]
+            let email = super::antigravity_cli::probe_identity().ok();
             anyhow::ensure!(
                 read_credential()? == credential,
                 "The agy login changed while checking its email. Refresh quota to check the new login."
@@ -646,7 +651,7 @@ fn agy_candidate_has_headroom(current: [Option<u8>; 2], candidate: [Option<u8>; 
 }
 
 pub fn auto_switch_agy() -> Result<super::ProviderSwitchOutcome> {
-    use super::antigravity_cli::{ensure_stopped, read_credential, read_usage};
+    use super::antigravity_cli::{ensure_stopped, read_quota_credential as read_credential, read_usage};
 
     let _lock = lock_operations()?;
     let mut store = load_store()?;

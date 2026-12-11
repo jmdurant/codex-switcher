@@ -7,6 +7,25 @@ pub fn read_credential() -> Result<Vec<u8>> {
     read_service("gemini")
 }
 
+/// Quota polling must never ask for a password or unlock the user's Keychain.
+/// Use a per-query policy, not the process-wide interaction switch, so an
+/// explicit capture/switch on another thread can still request access.
+pub fn read_quota_credential() -> Result<Vec<u8>> {
+    use security_framework::item::{ItemClass, ItemSearchOptions, SearchResult};
+    let items = ItemSearchOptions::new()
+        .class(ItemClass::generic_password())
+        .service("gemini")
+        .account("antigravity")
+        .load_data(true)
+        .skip_authenticated_items(true)
+        .search()
+        .context("Gemini quota is unavailable without Keychain approval. Capture the current agy login to allow access")?;
+    items.into_iter().find_map(|item| match item {
+        SearchResult::Data(value) if !value.is_empty() => Some(value),
+        _ => None,
+    }).context("Gemini quota is unavailable without Keychain approval. Capture the current agy login to allow access")
+}
+
 pub(super) fn read_service(service: &str) -> Result<Vec<u8>> {
     let credential = security_framework::passwords::get_generic_password(service, "antigravity")
         .context("Could not read the Antigravity session from Keychain; sign in to Antigravity or agy and allow Keychain access")?;
