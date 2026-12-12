@@ -387,7 +387,7 @@ function TrayMenu() {
   }, []);
 
   const agyRows: TrayAccount[] = agyAccounts.map(account => {
-    const active = agyUsage?.email ? account.email?.toLowerCase() === agyUsage.email.toLowerCase() : account.is_active;
+    const active = agyUsage?.email ? account.email?.toLowerCase() === agyUsage.email.toLowerCase() : !agyUsage && account.is_active;
     const quota = agyQuota(active ? agyUsage : account.savedUsage);
     return { id: account.id, name: account.name, active, quota: quota && !active ? quota + " (last reported)" : quota,
       onSelect: active ? undefined : () => void selectProvider("agy", account.id) };

@@ -804,7 +804,7 @@ fn append_agy_usage<R: Runtime>(app: &AppHandle<R>, menu: &Menu<R>) -> tauri::Re
     let email = usage.and_then(|report| report.email.as_deref());
     if let Some(cache) = cache.as_ref() {
         let mut accounts: Vec<_> = cache.accounts.iter().map(|(account, saved)| {
-            let active = email.map_or(account.is_active, |live| account.email.as_deref().is_some_and(|saved| live.eq_ignore_ascii_case(saved)));
+            let active = email.map_or(usage.is_none() && account.is_active, |live| account.email.as_deref().is_some_and(|saved| live.eq_ignore_ascii_case(saved)));
             (account, active, saved.as_ref())
         }).collect();
         accounts.sort_by_key(|(_, active, _)| !active);

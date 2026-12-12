@@ -450,7 +450,7 @@ export function AntigravityAccounts({ autoEnabled, onAutoStatus, sort }: {
           <div>
             <h3 className="text-sm font-semibold text-gray-900 dark:text-gray-100">Subscription usage</h3>
             <p className="mt-1 break-all text-xs text-gray-500 dark:text-gray-400">
-              Current CLI login · {currentAgyUsage?.email ?? currentAgyAccount?.email ?? currentAgyAccount?.name ?? "Email unavailable"}
+              Current CLI login{currentAgyUsage?.email ? " · " + currentAgyUsage.email : currentAgyAccount ? " · Last selected " + (currentAgyAccount.email ?? currentAgyAccount.name) : ""}
             </p>
           </div>
           <ProviderAccountSettings provider="agy" onClose={() => setDeleteCandidate(id => id === currentAgyAccount?.id ? null : id)}>

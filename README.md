@@ -416,10 +416,10 @@ signed-in Antigravity session and lets you switch between captured sessions.
 The `agy` CLI uses the shared credential (Windows Credential Manager or macOS
 Keychain). macOS uses Security.framework directly, keeping tokens out of command
 arguments. macOS may ask you to allow access to the `gemini` / `antigravity`
-Keychain item when capturing or switching. Quota reads do not request Keychain
-approval: if access requires interaction, quota is unavailable until you capture
-the current agy login and grant access. Background refreshes also avoid launching
-an interactive identity probe on macOS.
+Keychain item when capturing or switching. On macOS, routine quota checks use
+`agy usage --json` without reading the Keychain directly. The CLI does not
+report an email, so live quota appears under Current login and is not saved to
+an individual account. Auto-switch verifies the login and quota before switching.
 
 On Windows, macOS, and Linux, sign in to each Google account in `agy` and click **Capture agy**.
 **Add agy account** opens the CLI in a terminal and saves the account when you

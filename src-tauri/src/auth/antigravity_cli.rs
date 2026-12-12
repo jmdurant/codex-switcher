@@ -122,7 +122,7 @@ impl AgyUsageInfo {
 }
 
 pub(super) fn read_usage(credential: &[u8]) -> Result<AgyUsageInfo> {
-    read_usage_with(credential, read_quota_credential, query_usage)
+    read_usage_with(credential, read_credential, query_usage)
 }
 
 fn read_usage_with(
@@ -209,11 +209,6 @@ pub(crate) use super::agy_linux::{
 
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) use super::antigravity::read_antigravity_credential as read_credential;
-
-#[cfg(target_os = "macos")]
-pub(crate) use super::antigravity_macos::read_quota_credential;
-#[cfg(not(target_os = "macos"))]
-pub(crate) use read_credential as read_quota_credential;
 
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn has_credential() -> Result<bool> {

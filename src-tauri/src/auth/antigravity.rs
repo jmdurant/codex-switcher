@@ -574,8 +574,17 @@ pub fn warm_agy_account(id: &str) -> Result<()> {
     let active = store.active_agy_account_id.as_deref() == Some(id);
     let account = store.accounts.iter_mut().find(|a| a.id == id && a.agy_cli).context("Unknown agy login")?;
     if active {
+        #[cfg(target_os = "macos")]
+        let email = cli::probe_identity()?;
+        #[cfg(not(target_os = "macos"))]
         let (email, credential) = read_agy_login()?;
         anyhow::ensure!(account.email.as_ref().is_some_and(|e| e.eq_ignore_ascii_case(&email)), "The live agy login changed");
+        #[cfg(target_os = "macos")]
+        {
+            check_agy_warmup_quota(&cli::query_usage()?)?;
+            anyhow::ensure!(cli::probe_identity()? == email, "The live agy login changed");
+        }
+        #[cfg(not(target_os = "macos"))]
         check_agy_warmup_quota(&cli::read_usage(&credential)?)?;
         return cli::warm_gemini_pool();
     }
@@ -594,8 +603,18 @@ pub fn warm_agy_account(id: &str) -> Result<()> {
     anyhow::bail!("Select this agy login before warming it on this platform")
 }
 
+// agy can refresh the shared login during a usage query. Reading the
+// password afterwards can prompt even with kSecUseAuthenticationUISkip.
+// The CLI does not identify the account, so never cache this under a saved ID.
+#[cfg(target_os = "macos")]
 pub fn get_live_agy_usage() -> Result<super::antigravity_cli::AgyUsageInfo> {
-    use super::antigravity_cli::{read_quota_credential as read_credential, read_usage};
+    let _lock = lock_operations()?;
+    super::antigravity_cli::query_usage()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn get_live_agy_usage() -> Result<super::antigravity_cli::AgyUsageInfo> {
+    use super::antigravity_cli::{read_credential, read_usage};
     use sha2::{Digest, Sha256};
 
     static VERIFIED_EMAIL: Mutex<Option<([u8; 32], String)>> = Mutex::new(None);
@@ -612,11 +631,6 @@ pub fn get_live_agy_usage() -> Result<super::antigravity_cli::AgyUsageInfo> {
         if let Some((_, email)) = cache.as_ref().filter(|(known, _)| *known == fingerprint) {
             usage.email = Some(email.clone());
         } else {
-            // A background quota refresh must not launch an interactive agy
-            // identity probe. On macOS, capture supplies the verified identity.
-            #[cfg(target_os = "macos")]
-            let email: Option<String> = None;
-            #[cfg(not(target_os = "macos"))]
             let email = super::antigravity_cli::probe_identity().ok();
             anyhow::ensure!(
                 read_credential()? == credential,
@@ -635,6 +649,7 @@ pub fn get_live_agy_usage() -> Result<super::antigravity_cli::AgyUsageInfo> {
     Ok(usage)
 }
 
+#[cfg(any(test, not(target_os = "macos")))]
 fn agy_email_for_credential(store: &AntigravityAccountsStore, credential: &[u8]) -> Option<String> {
     let mut emails = store.accounts.iter()
         .filter(|account| account.agy_cli)
@@ -651,7 +666,7 @@ fn agy_candidate_has_headroom(current: [Option<u8>; 2], candidate: [Option<u8>; 
 }
 
 pub fn auto_switch_agy() -> Result<super::ProviderSwitchOutcome> {
-    use super::antigravity_cli::{ensure_stopped, read_quota_credential as read_credential, read_usage};
+    use super::antigravity_cli::{ensure_stopped, read_credential, read_usage};
 
     let _lock = lock_operations()?;
     let mut store = load_store()?;
@@ -666,6 +681,22 @@ pub fn auto_switch_agy() -> Result<super::ProviderSwitchOutcome> {
     }
     let email = active.email.clone().context("The saved agy login has no verified email")?;
     let active_id = active.id.clone();
+    let now = Utc::now();
+    let candidate_id = store.accounts.iter().filter(|account| {
+        account.agy_cli && account.id != active_id
+            && account.agy_auto_checked_at.is_none_or(|at| now - at >= chrono::TimeDelta::minutes(5))
+    }).min_by_key(|account| (account.agy_auto_checked_at, account.last_used_at)).map(|a| a.id.clone());
+    let Some(candidate_id) = candidate_id else {
+        return Ok(super::ProviderSwitchOutcome::Waiting("Waiting to recheck alternative agy accounts.".into()));
+    };
+    // Anonymous usage can rule out a switch, never authorize one.
+    #[cfg(target_os = "macos")]
+    {
+        if !super::antigravity_cli::query_usage()?.headroom().contains(&Some(0)) {
+            return Ok(super::ProviderSwitchOutcome::Waiting("No agy model group has reported an exhausted quota window.".into()));
+        }
+        ensure_stopped()?;
+    }
     let mut credential = read_credential()?;
     let mut headroom = read_usage(&credential)?.headroom();
     if !headroom.contains(&Some(0)) {
@@ -688,14 +719,8 @@ pub fn auto_switch_agy() -> Result<super::ProviderSwitchOutcome> {
         save_store(&store)?;
     }
     ensure_stopped()?;
-    let now = Utc::now();
-    let candidate = store.accounts.iter_mut().filter(|account| {
-        account.agy_cli && account.id != active_id
-            && account.agy_auto_checked_at.is_none_or(|at| now - at >= chrono::TimeDelta::minutes(5))
-    }).min_by_key(|account| (account.agy_auto_checked_at, account.last_used_at));
-    let Some(candidate) = candidate else {
-        return Ok(super::ProviderSwitchOutcome::Waiting("Waiting to recheck alternative agy accounts.".into()));
-    };
+    let candidate = store.accounts.iter_mut().find(|a| a.id == candidate_id)
+        .context("The candidate agy account changed")?;
     candidate.agy_auto_checked_at = Some(now);
     let candidate = candidate.clone();
     save_store(&store)?;
@@ -1671,6 +1696,39 @@ mod tests {
         write_state_value(&connection, AUTH_STATUS_KEY, auth_status).unwrap();
         write_state_value(&connection, OAUTH_TOKEN_KEY, oauth_token).unwrap();
         connection
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_quota_poll_uses_only_cli_and_keeps_usage_anonymous() {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(temp) = std::env::var_os("SWITCHER_TEST_QUOTA_CHILD") {
+            assert_eq!(get_config_dir().unwrap(), PathBuf::from(temp).join(".codex-switcher"));
+            assert!(load_store().unwrap().accounts.is_empty());
+            let mut store = AntigravityAccountsStore::default();
+            upsert_agy_account(&mut store, "", "a@example.org".into(), b"first");
+            let active = upsert_agy_account(&mut store, "", "b@example.org".into(), b"second");
+            save_store(&store).unwrap();
+            let report = get_live_agy_usage().unwrap();
+            assert_eq!(report.headroom()[0], Some(42));
+            assert!(report.email.is_none());
+            assert!(cached_agy_quota(&active.id).unwrap().is_none());
+            assert!(matches!(auto_switch_agy().unwrap(), super::super::ProviderSwitchOutcome::Waiting(reason)
+                if reason.contains("No agy model group")));
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let cli = home.path().join("agy");
+        fs::write(&cli, r#"#!/bin/sh
+[ "$*" = "usage --json" ] || exit 1
+printf '%s\n' '{"status":"SUCCESS","response":"Gemini Models\tWeekly Limit Remaining\t42%\t-\nGemini Models\tFive Hour Limit Remaining\t81%\t-"}'
+"#).unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env("SWITCHER_TEST_QUOTA_CHILD", home.path())
+            .env("HOME", home.path()).env("PATH", home.path()).status().unwrap();
+        assert!(result.success());
     }
 
     #[test]
