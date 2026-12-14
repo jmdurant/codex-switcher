@@ -88,9 +88,8 @@ pnpm tauri dev
 pnpm tauri build
 ```
 
-> **Windows:** the `pnpm tauri` script runs through a POSIX shell wrapper
-> (`sh ./scripts/tauri.sh`) and will not work in PowerShell/CMD. Use the
-> `tauri:win` script instead: `pnpm tauri:win dev` and `pnpm tauri:win build`.
+> **Windows:** `pnpm tauri dev` and `pnpm tauri build` work directly in
+> PowerShell and CMD (`pnpm tauri:win` remains available as an alias).
 
 The built application will be in `src-tauri/target/release/bundle/`.
 
@@ -157,11 +156,10 @@ can reopen it so the extension can restore the terminal.
 pnpm install:extensions
 ```
 
-On Linux and macOS this command installs the companion in detected editors and
-enables automatic installation after future companion builds from this checkout
-(`pnpm --dir ide-extension run package`). To turn this off, run
-`node scripts/install-extensions.mjs --disable-auto`. On Windows, package
-the VSIX and use the editor's **Install from VSIX** command.
+On Windows, Linux, and macOS this command installs the companion in detected
+editors and enables automatic installation after future companion builds from
+this checkout (`pnpm --dir ide-extension run package`). To turn this off, run
+`node scripts/install-extensions.mjs --disable-auto`.
 
 Packaging works on macOS/Linux with `zip` installed (included with macOS), and
 on Windows with PowerShell. The editor CLI must be available on your `PATH`.

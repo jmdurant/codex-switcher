@@ -246,13 +246,12 @@ fn kill_codex_processes_scoped(terminals: Option<&[u32]>) -> Result<KillCodexPro
 pub(super) fn captured_terminals_cover(pids: &[u32], terminals: &[u32]) -> Result<bool, String> {
     #[cfg(windows)]
     {
-        let output = windows_powershell_command().creation_flags(CREATE_NO_WINDOW)
-            .args(["-NoProfile","-NonInteractive","-Command","Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId | ConvertTo-Json -Compress"])
-            .output().map_err(|e|e.to_string())?;
-        if !output.status.success() { return Err("Could not verify captured process ancestry".into()); }
-        let rows: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).map_err(|e|e.to_string())?;
-        let parents: std::collections::HashMap<u32,u32> = rows.iter().filter_map(|r|Some((r["ProcessId"].as_u64()? as u32,r["ParentProcessId"].as_u64()? as u32))).collect();
-        return Ok(pids.iter().all(|pid| has_captured_ancestor(*pid,terminals,&parents)));
+        let snapshot = windows_process_snapshot()?;
+        let parents: std::collections::HashMap<u32, u32> = snapshot
+            .into_iter()
+            .map(|(pid, parent, _)| (pid, parent))
+            .collect();
+        return Ok(pids.iter().all(|pid| has_captured_ancestor(*pid, terminals, &parents)));
     }
     #[cfg(unix)]
     {
@@ -262,6 +261,68 @@ pub(super) fn captured_terminals_cover(pids: &[u32], terminals: &[u32]) -> Resul
     }
     #[allow(unreachable_code)]
     Ok(false)
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_process_snapshot() -> Result<Vec<(u32, u32, String)>, String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+            return Err("Could not snapshot Windows processes".into());
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut result = Vec::new();
+        if Process32FirstW(snapshot, &mut entry) != 0 {
+            loop {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&ch| ch == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                result.push((entry.th32ProcessID, entry.th32ParentProcessID, name));
+                if Process32NextW(snapshot, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snapshot);
+        Ok(result)
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_process_creation_time_ms(pid: u32) -> Option<i64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut creation: FILETIME = std::mem::zeroed();
+        let mut exit: FILETIME = std::mem::zeroed();
+        let mut kernel: FILETIME = std::mem::zeroed();
+        let mut user: FILETIME = std::mem::zeroed();
+        let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
+        CloseHandle(handle);
+        if ok == 0 {
+            return None;
+        }
+        let ft = ((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64);
+        let unix_ms = (ft / 10_000).checked_sub(11_644_473_600_000)?;
+        i64::try_from(unix_ms).ok()
+    }
 }
 
 #[cfg(any(windows,test))]
@@ -485,12 +546,21 @@ pub(super) fn process_exists(pid: u32) -> bool {
 
     #[cfg(windows)]
     {
-        return windows_system32_command("tasklist.exe")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-            .output()
-            .map(|output| String::from_utf8_lossy(&output.stdout).contains(&pid.to_string()))
-            .unwrap_or(false);
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return GetLastError() == ERROR_ACCESS_DENIED;
+            }
+            let mut exit_code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &mut exit_code);
+            CloseHandle(handle);
+            return ok != 0 && exit_code == STILL_ACTIVE as u32;
+        }
     }
 
     #[allow(unreachable_code)]
@@ -1645,4 +1715,20 @@ fn is_windows_codex_shortcut_name(file_name: &str) -> bool {
         || shortcut_name.starts_with("codex ")
         || shortcut_name.contains("openai codex")
         || (shortcut_name.contains("openai") && shortcut_name.contains("codex"))
+}
+
+#[cfg(all(test, windows))]
+mod windows_native_tests {
+    use super::*;
+
+    #[test]
+    fn native_win32_process_helpers_inspect_current_process() {
+        let pid = std::process::id();
+        assert!(process_exists(pid));
+        let snapshot = windows_process_snapshot().expect("snapshot should succeed");
+        assert!(snapshot.iter().any(|(id, _, _)| *id == pid));
+        let born = windows_process_creation_time_ms(pid).expect("creation time should succeed");
+        let now = chrono::Utc::now().timestamp_millis();
+        assert!(born > 1_577_836_800_000 && born <= now + 5_000);
+    }
 }

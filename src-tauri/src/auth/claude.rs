@@ -19,6 +19,7 @@ pub(crate) struct ClaudePaths {
     pub config: PathBuf,
     pub metadata: PathBuf,
     pub data: PathBuf,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub keychain_service: String,
 }
 

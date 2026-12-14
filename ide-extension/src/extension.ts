@@ -9,7 +9,7 @@ import * as vscode from "vscode";
 
 import { classifyCommand, isLastResumeCommand, resumeInvocation, RESUME_TOOLS, sessionIdFromCommand, yoloFromCommand, launchFromCommand, launchFromArgs, providerLaunch, hasShellSafeArguments, type ResumeLaunch, type ResumeTool } from "./session";
 import { CodexReader } from "./codexRpc";
-import { linuxProviderForTerminal, claudeSessionForTerminal, discoverSessions, discoverUnixCodexProcesses, ownerForTerminal } from "./sessionDiscovery";
+import { linuxProviderForTerminal, discoverWindowsClaudeSessions, claudeSessionForTerminal, discoverSessions, discoverUnixCodexProcesses, ownerForTerminal } from "./sessionDiscovery";
 import { identifyAutomaticSession } from "./automaticSession";
 import { redrawTerminal } from "./terminalRedraw";
 import { readTerminalBuffer, startTerminalObservation, observeTerminalOutput, resizeTerminalBuffer, resetTerminalBuffer } from "./terminalBuffer";
@@ -515,14 +515,17 @@ async function acceptVerifiedCodexUpdate(terminal: vscode.Terminal, active: Acti
 }
 
 async function refreshProviderTerminals(): Promise<void> {
-  if (process.platform !== "linux") return;
+  if (process.platform !== "linux" && process.platform !== "win32") return;
   const config = process.env.CLAUDE_CONFIG_DIR ?? path.join(os.homedir(), ".claude");
+  const windowsClaude = process.platform === "win32" ? await discoverWindowsClaudeSessions(config) : undefined;
   await Promise.all(vscode.window.terminals.map(async terminal => {
     const active = activeExecutions.get(terminal);
     if (active?.tool === "codex" && active.execution) return;
     const terminalPid = await terminal.processId;
     if (!terminalPid) return;
-    const job = await linuxProviderForTerminal(terminalPid, config);
+    const job = process.platform === "win32"
+      ? windowsClaude?.forTerminal(terminalPid)
+      : await linuxProviderForTerminal(terminalPid, config);
     if (stopped || !enabled() || !vscode.window.terminals.includes(terminal) || activeExecutions.get(terminal) !== active) return;
     if (!job) {
       if (active?.providerProcessId) {
@@ -541,7 +544,14 @@ async function refreshProviderTerminals(): Promise<void> {
       : { tool: job.tool, cwd: job.cwd, terminalProcessId: terminalPid, discovered: true };
     if (!entry.execution) {
       entry.cwd = job.cwd;
-      try { entry.launch = providerLaunch(job.argv, job.tool); entry.launchError = undefined; }
+      try {
+        entry.launch = "argv" in job
+          ? providerLaunch(job.argv, job.tool)
+          : job.commandLine
+            ? launchFromCommand(job.commandLine)
+            : undefined;
+        entry.launchError = undefined;
+      }
       catch { entry.launchError = "Launch options unsupported for automatic resume."; }
     }
     entry.providerProcessId = job.pid;

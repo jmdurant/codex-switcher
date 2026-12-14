@@ -62,3 +62,24 @@ test("Linux discovers VS Code and uses the Antigravity CLI beside its Electron b
     assert.deepEqual(discoverLinuxEditors(bin).map(editor => editor.cli), [join(bin,"code"), cli]);
   } finally { rmSync(root, {recursive:true, force:true}); }
 });
+
+test("Windows discovers VS Code and Antigravity IDE from PATH and standard program directories", async () => {
+  const { discoverWindowsEditors } = await import("../scripts/install-extensions.mjs");
+  const root = mkdtempSync(join(tmpdir(), "switcher win "));
+  try {
+    const pathDir = join(root, "path-bin");
+    const programsDir = join(root, "Programs");
+    const agyBin = join(programsDir, "Antigravity IDE", "bin");
+    const standaloneAgy = join(programsDir, "Antigravity");
+    mkdirSync(pathDir, { recursive: true });
+    mkdirSync(agyBin, { recursive: true });
+    mkdirSync(standaloneAgy, { recursive: true });
+    writeFileSync(join(pathDir, "code.cmd"), "");
+    writeFileSync(join(agyBin, "antigravity-ide.cmd"), "");
+    writeFileSync(join(standaloneAgy, "Antigravity.exe"), "");
+    const found = discoverWindowsEditors(pathDir, [programsDir]);
+    assert.deepEqual(found.map((editor: { name: string }) => editor.name), ["VS Code", "Antigravity IDE"]);
+    assert.equal(found[0].cli, join(pathDir, "code.cmd"));
+    assert.equal(found[1].cli, join(agyBin, "antigravity-ide.cmd"));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

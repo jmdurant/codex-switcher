@@ -176,8 +176,11 @@ fn apply_dock_display_mode<R: Runtime>(app: &AppHandle<R>, mode: DockDisplayMode
 }
 
 fn build_menu<R: Runtime>(app: &AppHandle<R>, settings: &AppSettings) -> tauri::Result<Menu<R>> {
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     let pkg_info = app.package_info();
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     let config = app.config();
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     let about_metadata = AboutMetadata {
         name: Some(pkg_info.name.clone()),
         version: Some(pkg_info.version.to_string()),
@@ -252,7 +255,7 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>, settings: &AppSettings) -> tauri::
         Submenu::with_items(app, "Settings", true, &[&tray_settings, &dock_settings])?;
 
     #[cfg(not(target_os = "macos"))]
-    let settings_menu = Submenu::with_items(app, "Settings", true, &[&tray_settings])?;
+    let _settings_menu = Submenu::with_items(app, "Settings", true, &[&tray_settings])?;
 
     let window_menu = Submenu::with_items(
         app,

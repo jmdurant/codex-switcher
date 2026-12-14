@@ -97,21 +97,31 @@ pub(super) fn agy_path() -> Result<std::ffi::OsString> {
     let local = dirs::home_dir().map(|home| home.join(".local/bin"));
     let paths = paths.chain(local);
     #[cfg(windows)]
-    let paths = paths.chain(dirs::data_local_dir().map(|p| p.join("agy/bin")));
+    let paths = paths
+        .chain(dirs::data_local_dir().map(|p| p.join("agy/bin")))
+        .chain(dirs::config_dir().map(|p| p.join("npm")));
     #[cfg(target_os = "macos")]
     let paths = paths.chain(["/opt/homebrew/bin".into(), "/usr/local/bin".into()]);
     Ok(std::env::join_paths(paths)?)
 }
 
 pub(super) fn provider_executable(name: &str) -> Result<std::path::PathBuf> {
-    let filename = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-    std::env::split_paths(&agy_path()?)
+    let search_path = agy_path()?;
+    let dirs: Vec<_> = std::env::split_paths(&search_path)
         .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(&filename))
-        .find(|file| file.is_file())
-        .with_context(|| {
-            format!("Could not find {filename}. Install the native CLI and restart the switcher.")
-        })
+        .collect();
+    let filename = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    if let Some(found) = dirs.iter().map(|dir| dir.join(&filename)).find(|file| file.is_file()) {
+        return Ok(found);
+    }
+    #[cfg(windows)]
+    {
+        let cmd_name = format!("{name}.cmd");
+        if let Some(found) = dirs.iter().map(|dir| dir.join(&cmd_name)).find(|file| file.is_file()) {
+            return Ok(found);
+        }
+    }
+    anyhow::bail!("Could not find {filename}. Install the native CLI and restart the switcher.")
 }
 
 impl AgyUsageInfo {
@@ -268,13 +278,23 @@ pub(crate) fn switch_blockers() -> Result<Vec<(u32, bool)>> {
     return super::antigravity_macos::switch_blockers();
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let output = crate::commands::process::windows_powershell_command()
-            .creation_flags(crate::commands::process::CREATE_NO_WINDOW)
-            .args(["-NoProfile", "-NonInteractive", "-Command",
-                "$ErrorActionPreference='Stop'; Get-Process -Name 'agy','Antigravity','Antigravity IDE' -ErrorAction SilentlyContinue | ForEach-Object { '{0} {1}' -f $_.Id,$_.ProcessName }; exit 0"]).output()?;
-        ensure!(output.status.success(), "Could not inspect Antigravity processes");
-        parse_switch_blockers(&String::from_utf8_lossy(&output.stdout))
+        let snapshot = crate::commands::process::windows_process_snapshot()
+            .map_err(|err| anyhow::anyhow!("Could not inspect Antigravity processes: {err}"))?;
+        let mut pids = Vec::new();
+        for (pid, _, name) in snapshot {
+            let stem = name
+                .strip_suffix(".exe")
+                .or_else(|| name.strip_suffix(".EXE"))
+                .unwrap_or(&name)
+                .to_ascii_lowercase();
+            if matches!(
+                stem.as_str(),
+                "agy" | "antigravity" | "antigravity-ide" | "antigravity ide"
+            ) {
+                pids.push((pid, stem == "agy"));
+            }
+        }
+        Ok(pids)
     }
     #[cfg(target_os = "linux")]
     {
@@ -284,7 +304,7 @@ pub(crate) fn switch_blockers() -> Result<Vec<(u32, bool)>> {
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 fn parse_switch_blockers(output: &str) -> Result<Vec<(u32, bool)>> {
     let mut pids = Vec::new();
     for line in output.lines().filter(|line| !line.trim().is_empty()) {

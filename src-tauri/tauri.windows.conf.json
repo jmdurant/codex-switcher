@@ -3,7 +3,7 @@
   "app": {
     "windows": [
       {
-        "title": "Codex Switcher",
+        "title": "AI Account Switcher",
         "maximized": true,
         "width": 900,
         "height": 700,

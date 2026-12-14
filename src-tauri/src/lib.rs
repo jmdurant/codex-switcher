@@ -25,6 +25,7 @@ use commands::{
     start_login, start_relogin, switch_account, switch_antigravity_account, warmup_account,
     warmup_all_accounts,
 };
+#[cfg(target_os = "macos")]
 use tauri::Emitter;
 use tauri::Manager;
 

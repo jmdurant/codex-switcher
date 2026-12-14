@@ -344,6 +344,7 @@ pub async fn complete_ide_resume(
     finish_ide_resume(&request_id, resume, true, handoff).await
 }
 
+#[allow(dead_code)]
 pub(crate) async fn complete_ide_resume_internal(
     request_id: &str,
     resume: bool,

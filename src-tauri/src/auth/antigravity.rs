@@ -526,6 +526,7 @@ pub(crate) fn cached_agy_quota(id: &str) -> Result<Option<SavedAgyQuota>> {
 
 pub fn saved_agy_quota(id: &str) -> Result<Option<SavedAgyQuota>> {
     let store = load_store()?;
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     let account = store.accounts.iter().find(|a| a.id == id && a.agy_cli).context("Unknown agy account")?;
     let cached = cached_agy_quota(id)?;
     #[cfg(target_os = "linux")]
@@ -1350,23 +1351,13 @@ fn ensure_antigravity_not_running() -> Result<()> {
 fn running_antigravity_processes() -> Result<Vec<String>> {
     #[cfg(windows)]
     {
+        let snapshot = crate::commands::process::windows_process_snapshot()
+            .map_err(|err| anyhow::anyhow!("Could not inspect running Antigravity processes: {err}"))?;
         let mut running = Vec::new();
         for executable in ["Antigravity IDE.exe", "Antigravity.exe", "agy.exe"] {
-            let output = crate::commands::process::windows_system32_command("tasklist.exe")
-                .creation_flags(crate::commands::process::CREATE_NO_WINDOW)
-                .args([
-                    "/FI",
-                    &format!("IMAGENAME eq {executable}"),
-                    "/FO",
-                    "CSV",
-                    "/NH",
-                ])
-                .output()
-                .context("Failed to check for running Antigravity processes")?;
-            anyhow::ensure!(output.status.success(), "Could not inspect running Antigravity processes");
-            if String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .any(|line| line.trim_start().starts_with('"'))
+            if snapshot
+                .iter()
+                .any(|(_, _, name)| name.eq_ignore_ascii_case(executable))
             {
                 running.push(executable.to_string());
             }

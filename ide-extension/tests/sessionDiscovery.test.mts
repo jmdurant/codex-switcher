@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { registrationOwnsTerminal, ownerForTerminal, parseOwners, lsofNames, sessionFromOpenFiles } from "../src/sessionDiscovery.ts";
+import { registrationOwnsTerminal, matchWindowsClaudeTerminal, ownerForTerminal, parseOwners, lsofNames, sessionFromOpenFiles } from "../src/sessionDiscovery.ts";
 
 const a = "01991234-1234-7123-8123-123456789abc";
 const b = "01991234-1234-7123-8123-123456789def";
@@ -43,4 +43,27 @@ test("native Claude registration must belong to the current PID lifetime and exa
   assert.equal(registrationOwnsTerminal(rows, 22, 3100, 12, 1), false);
   rows.get(11)!.born = 4000;
   assert.equal(registrationOwnsTerminal(rows, 22, 3100, 11, 1), false);
+});
+
+test("Windows Claude terminal discovery matches unique descendant with command line", () => {
+  const rows = new Map([
+    [11, { pid: 11, parent: 1, born: 1000 }],
+    [22, { pid: 22, parent: 11, born: 2000, commandLine: "claude.exe --model sonnet" }],
+    [99, { pid: 99, parent: 1, born: 1000 }],
+    [33, { pid: 33, parent: 99, born: 2000, commandLine: "claude.exe" }],
+  ]);
+  const records = [
+    { pid: 22, cwd: "C:\\work", startedAt: 2500, sessionId: a },
+    { pid: 33, cwd: "C:\\other", startedAt: 2500, sessionId: b },
+  ];
+  assert.deepEqual(matchWindowsClaudeTerminal(rows, records, 11), {
+    tool: "claude",
+    pid: 22,
+    cwd: "C:\\work",
+    commandLine: "claude.exe --model sonnet",
+    sessionId: a,
+  });
+  assert.equal(matchWindowsClaudeTerminal(rows, records, 99)?.sessionId, b);
+  assert.equal(matchWindowsClaudeTerminal(rows, records, 44), undefined);
+  assert.equal(matchWindowsClaudeTerminal(rows, [...records, { pid: 22, cwd: "C:\\work", startedAt: 2600, sessionId: b }], 11), undefined);
 });
