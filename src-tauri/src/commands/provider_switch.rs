@@ -41,8 +41,9 @@ impl Provider {
                 let start = process::windows_process_creation_time_ms(pid)
                     .context("Process list changed. Retry the switch.")?
                     .to_string();
-                #[cfg(not(any(target_os = "linux", windows)))]
-                let start = String::new();
+                #[cfg(target_os = "macos")]
+                let start = process::mac_start_us(pid)
+                    .context("Process list changed. Retry the switch.")?.to_string();
                 Ok((pid, start))
             })
             .collect()
@@ -110,11 +111,11 @@ impl Provider {
         Ok(())
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn verify_conversation(self, pid: u32, id: uuid::Uuid, start: &str) -> Result<()> {
         match self {
             Self::Claude => {
-                let born_ms: i64 = start
+                let birth: i64 = start
                     .parse()
                     .context("Could not verify the provider process lifetime")?;
                 let path = claude::ClaudePaths::current()?
@@ -124,6 +125,10 @@ impl Provider {
                 let session: serde_json::Value = serde_json::from_slice(
                     &std::fs::read(path).context("Claude session registration is unavailable")?,
                 )?;
+                #[cfg(target_os = "macos")]
+                let born_ms = birth / 1000;
+                #[cfg(windows)]
+                let born_ms = birth;
                 let now_ms = chrono::Utc::now().timestamp_millis();
                 let started_at = session["startedAt"].as_i64();
                 let verified = session["pid"].as_u64() == Some(u64::from(pid))
@@ -318,7 +323,6 @@ async fn coordinated(provider: Provider, account_id: String, quota_source: Optio
                         .map_err(anyhow::Error::msg)
                 };
                 let pairs = match_terminals(remaining.keys().copied(), &terminals, owns)?;
-                #[cfg(any(target_os = "linux", windows))]
                 let verify = |pid: u32, terminal: u32, jobs: &BTreeMap<u32, String>| {
                     let id = sessions
                         .iter()
@@ -331,7 +335,6 @@ async fn coordinated(provider: Provider, account_id: String, quota_source: Optio
                         jobs.get(&pid).context("Missing process lifetime")?,
                     )
                 };
-                #[cfg(any(target_os = "linux", windows))]
                 for &(pid, terminal) in &pairs {
                     verify(pid, terminal, &remaining)?;
                 }
@@ -340,7 +343,6 @@ async fn coordinated(provider: Provider, account_id: String, quota_source: Optio
                         provider.jobs()? == remaining && owns(pid, terminal)?,
                         "Running sessions changed before closure. Retry the switch."
                     );
-                    #[cfg(any(target_os = "linux", windows))]
                     verify(pid, terminal, &remaining)?;
                     process::terminate_process(pid);
                     for _ in 0..20 {

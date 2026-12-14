@@ -22,7 +22,7 @@ const compiled = await build({
       export async function discoverSessions() { return globalThis.getTestOwners(); }
       export async function discoverUnixCodexProcesses() { return []; }
       export async function linuxProviderForTerminal() { return undefined; }
-      export async function discoverWindowsClaudeSessions() { return { forTerminal: () => undefined }; }
+      export async function discoverNativeClaudeSessions() { return { forTerminal: () => undefined }; }
       export async function claudeSessionForTerminal() { return undefined; }
     `, resolveDir: process.cwd() }));
   } }],

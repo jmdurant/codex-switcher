@@ -147,8 +147,46 @@ fn kill_codex_processes_blocking() -> Result<KillCodexProcessesResult, String> {
     kill_codex_processes_scoped(None)
 }
 
-pub(crate) async fn kill_captured_codex_processes(terminals: Vec<u32>) -> Result<KillCodexProcessesResult, String> {
-    tokio::task::spawn_blocking(move || kill_codex_processes_scoped(Some(&terminals)))
+#[cfg(target_os = "macos")]
+pub(super) fn mac_start_us(pid: u32) -> Option<u64> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of_val(&info) as i32;
+    // proc_pidinfo fills the fixed-size structure. Reject partial reads.
+    let info = unsafe {
+        if libc::proc_pidinfo(pid.try_into().ok()?, libc::PROC_PIDTBSDINFO, 0,
+            info.as_mut_ptr().cast(), size) != size { return None; }
+        info.assume_init()
+    };
+    (info.pbi_pid == pid).then_some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+}
+
+fn same_process(before: &Births, pid: u32) -> bool {
+    before.get(&pid).is_some_and(|birth| Some(*birth) == process_birth(pid))
+}
+
+fn process_birth(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    { mac_start_us(pid) }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?
+            .rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
+    }
+    #[cfg(windows)]
+    { windows_process_creation_time_ms(pid)?.try_into().ok() }
+}
+
+type Births = std::collections::HashMap<u32, u64>;
+
+pub(super) async fn codex_births() -> Result<Births, String> {
+    tokio::task::spawn_blocking(|| {
+        let (pids, _) = find_codex_processes().map_err(|e| e.to_string())?;
+        Ok(pids.into_iter().filter_map(|pid| Some((pid, process_birth(pid)?))).collect())
+    }).await.map_err(|e| e.to_string())?
+}
+
+pub(crate) async fn kill_captured_codex_processes(terminals: Vec<u32>, before: Births) -> Result<KillCodexProcessesResult, String> {
+    tokio::task::spawn_blocking(move || kill_codex_processes_scoped(Some((&terminals, &before))))
         .await.map_err(|e|e.to_string())?
 }
 
@@ -166,11 +204,16 @@ pub(crate) async fn captured_codex_still_running(terminals: &[u32]) -> Result<bo
     Ok(false)
 }
 
-fn kill_codex_processes_scoped(terminals: Option<&[u32]>) -> Result<KillCodexProcessesResult, String> {
+fn kill_codex_processes_scoped(scope: Option<(&[u32], &Births)>) -> Result<KillCodexProcessesResult, String> {
     let (mut pids, _) = find_codex_processes().map_err(|e| e.to_string())?;
-    if let Some(terminals) = terminals {
+    if let Some((terminals, before)) = scope {
         // Account auth is shared, but interruption is limited to captured IDE roots.
         pids = captured_process_roots(pids, |pid| captured_terminals_cover(&[pid], terminals))?;
+        for pid in &pids {
+            if !same_process(before, *pid) {
+                return Err("Codex changed during IDE capture. Retry the switch.".into());
+            }
+        }
     }
     let targeted_count = pids.len();
     let mut killed_pids = Vec::new();
@@ -265,7 +308,7 @@ pub(super) fn captured_terminals_cover(pids: &[u32], terminals: &[u32]) -> Resul
 
 #[cfg(windows)]
 pub(crate) fn windows_process_snapshot() -> Result<Vec<(u32, u32, String)>, String> {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
@@ -293,7 +336,11 @@ pub(crate) fn windows_process_snapshot() -> Result<Vec<(u32, u32, String)>, Stri
                 }
             }
         }
+        let error = GetLastError();
         CloseHandle(snapshot);
+        if result.is_empty() || error != ERROR_NO_MORE_FILES {
+            return Err(format!("Incomplete Windows process snapshot (error {error})"));
+        }
         Ok(result)
     }
 }
@@ -996,6 +1043,17 @@ fn is_ide_plugin_process(command: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::captured_process_roots;
+
+    #[test]
+    fn codex_capture_rejects_missing_or_reused_process_ids() {
+        let pid = std::process::id();
+        let birth = super::process_birth(pid).unwrap();
+        assert!(birth > 0);
+        assert!(super::same_process(&super::Births::from([(pid, birth)]), pid));
+        assert!(!super::same_process(&super::Births::from([(pid, birth - 1)]), pid));
+        assert!(!super::same_process(&super::Births::new(), pid));
+    }
+
     #[test]
     fn scoped_switch_leaves_uncaptured_processes_running() {
         assert_eq!(captured_process_roots(vec![10,20,30], |pid| Ok(pid == 20)).unwrap(), vec![20]);

@@ -332,6 +332,11 @@ three platforms.
 
 ## Claude Code
 
+The companion can rediscover Claude sessions in restored IDE terminals on
+macOS, Windows, and Linux. On macOS and Linux it checks the foreground job.
+Before closing Claude, the switcher checks the terminal ancestry, process
+start time, and registered conversation again. A mismatch cancels the switch.
+
 The **Claude Code** section manages subscription logins on Windows, macOS, and
 Linux/Unix. Sign in using `claude auth login`, quit all Claude Code sessions, and
 choose **Capture Session**. Capturing the same account and organization again

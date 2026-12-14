@@ -29,7 +29,7 @@ export async function discoverSessions(scriptPath: string): Promise<SessionOwner
 }
 
 interface NativeProcess { pid: number; parent: number; born: number; commandLine?: string }
-export interface WindowsClaudeSession { tool: "claude"; pid: number; cwd: string; commandLine?: string; sessionId: string }
+export interface NativeClaudeSession { tool: "claude"; pid: number; cwd: string; commandLine?: string; sessionId: string }
 
 // Only accept a registration created during this process lifetime. macOS ps
 // rounds birth times down to whole seconds, so use the upper bound there.
@@ -49,35 +49,14 @@ export function registrationOwnsTerminal(rows: ReadonlyMap<number, NativeProcess
   return false;
 }
 
-export async function discoverWindowsClaudeSessions(config: string): Promise<{
-  forTerminal: (terminalPid: number) => WindowsClaudeSession | undefined;
+export async function discoverNativeClaudeSessions(config: string): Promise<{
+  forTerminal: (terminalPid: number) => NativeClaudeSession | undefined;
 }> {
   const empty = { forTerminal: () => undefined };
-  if (process.platform !== "win32") return empty;
+  if (process.platform !== "win32" && process.platform !== "darwin") return empty;
   const folder = path.join(config, "sessions");
   const entries = (await fs.readdir(folder).catch(() => [] as string[])).filter(name => /^\d+\.json$/.test(name));
   if (!entries.length) return empty;
-  const ps = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  const script = `$ErrorActionPreference='Stop'; ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process | Where-Object CreationDate | ForEach-Object { @{pid=$_.ProcessId; parent=$_.ParentProcessId; born=([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds(); cmd=$_.CommandLine} })`;
-  const { stdout } = await promisify(execFile)(ps, ["-NoProfile", "-NonInteractive", "-Command", script], {
-    windowsHide: true, timeout: 8000, maxBuffer: 4 * 1024 * 1024,
-  }).catch(() => ({ stdout: "[]" }));
-  const parsed: unknown = JSON.parse(stdout.replace(/^\uFEFF/, "") || "[]");
-  const rows = new Map<number, NativeProcess>();
-  if (Array.isArray(parsed)) {
-    for (const item of parsed) {
-      if (!item || typeof item !== "object") continue;
-      const row = item as { pid?: unknown; parent?: unknown; born?: unknown; cmd?: unknown };
-      if (Number.isSafeInteger(row.pid) && Number.isSafeInteger(row.parent) && Number.isFinite(row.born)) {
-        rows.set(Number(row.pid), {
-          pid: Number(row.pid),
-          parent: Number(row.parent),
-          born: Number(row.born),
-          commandLine: typeof row.cmd === "string" ? row.cmd : undefined,
-        });
-      }
-    }
-  }
   const records = (await Promise.all(entries.map(async name => {
     try {
       const record = JSON.parse(await fs.readFile(path.join(folder, name), "utf8"));
@@ -86,16 +65,58 @@ export async function discoverWindowsClaudeSessions(config: string): Promise<{
     } catch { return undefined; }
   }))).filter((r): r is { pid: number; cwd: string; startedAt: number; sessionId: string } => r !== undefined);
 
+  if (!records.length) return empty;
+  const rows = await nativeProcessTimes().catch(() => new Map<number, NativeProcess>());
+  // macOS ps truncates to seconds. Same-second registrations are candidates
+  // only. Before closing the process the switcher checks proc_pidinfo.
+  const candidates = records.map(r => r.pid).filter(pid => Number.isSafeInteger(pid) && pid > 1 && rows.has(pid));
+  if (!candidates.length) return empty;
+  // Request arguments only for registered live Claude processes.
+  if (process.platform === "darwin") {
+    const { stdout } = await promisify(execFile)("/bin/ps", ["-ww", "-p", candidates.join(","), "-o", "pid=,pgid=,tpgid=,comm="],
+      { timeout: 3000 }).catch(() => ({ stdout: "" }));
+    const foreground = new Set<number>();
+    for (const line of stdout.split("\n")) {
+      const m = line.trim().match(/^(\d+)\s+(\d+)\s+(\d+)\s+(.+)$/);
+      if (!m || m[2] !== m[3] || Number(m[2]) <= 1) continue;
+      const row = rows.get(Number(m[1]));
+      if (row && (/(?:^|\/)claude(?:-code)?$/.test(m[4]) || m[4].includes("/claude/versions/") ||
+          /(?:^|\/)(?:node|bun)$/.test(m[4]))) foreground.add(row.pid);
+    }
+    if (!foreground.size) return empty;
+    const args = await promisify(execFile)("/bin/ps", ["-ww", "-p", [...foreground].join(","), "-o", "pid=,args="],
+      { timeout: 3000 }).catch(() => ({ stdout: "" }));
+    for (const line of args.stdout.split("\n")) {
+      const m = line.trim().match(/^(\d+)\s+(.+)$/);
+      if (!m) continue;
+      const row = rows.get(Number(m[1]));
+      if (row && foreground.has(row.pid)) row.commandLine = m[2];
+    }
+    for (const pid of candidates) if (!rows.get(pid)?.commandLine) rows.delete(pid);
+  } else {
+    const ps = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const filter = candidates.map(pid => "ProcessId=" + pid).join(" OR ");
+    const script = `$ErrorActionPreference='Stop'; Get-CimInstance Win32_Process -Filter '${filter}' -Property ProcessId,CreationDate,CommandLine | ForEach-Object { '{0} {1} {2}' -f $_.ProcessId,([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds(),$_.CommandLine }`;
+    const { stdout } = await promisify(execFile)(ps, ["-NoProfile", "-NonInteractive", "-Command", script],
+      { windowsHide: true, timeout: 8000 }).catch(() => ({ stdout: "" }));
+    for (const line of stdout.split(/\r?\n/)) {
+      const m = line.match(/^(\d+) (\d+) (.+)$/);
+      if (!m) continue;
+      const row = rows.get(Number(m[1]));
+      if (row && row.born === Number(m[2])) row.commandLine = m[3];
+    }
+    for (const pid of candidates) if (!rows.get(pid)?.commandLine) rows.delete(pid);
+  }
   return {
-    forTerminal: (terminalPid: number) => matchWindowsClaudeTerminal(rows, records, terminalPid),
+    forTerminal: (terminalPid: number) => matchNativeClaudeTerminal(rows, records, terminalPid),
   };
 }
 
-export function matchWindowsClaudeTerminal(
+export function matchNativeClaudeTerminal(
   rows: ReadonlyMap<number, NativeProcess>,
   records: ReadonlyArray<{ pid: number; cwd: string; startedAt: number; sessionId: string }>,
   terminalPid: number,
-): WindowsClaudeSession | undefined {
+): NativeClaudeSession | undefined {
   const matches = records.filter(record => registrationOwnsTerminal(rows, record.pid, record.startedAt, terminalPid, 1));
   if (matches.length !== 1) return undefined;
   const match = matches[0];
@@ -112,7 +133,7 @@ async function nativeProcessTimes(): Promise<Map<number, NativeProcess>> {
   let rows: NativeProcess[];
   if (process.platform === "win32") {
     const ps = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    const script = `$ErrorActionPreference='Stop'; Get-CimInstance Win32_Process | Where-Object CreationDate | ForEach-Object { '{0} {1} {2}' -f $_.ProcessId,$_.ParentProcessId,([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() }`;
+    const script = `$ErrorActionPreference='Stop'; Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate | Where-Object CreationDate | ForEach-Object { '{0} {1} {2}' -f $_.ProcessId,$_.ParentProcessId,([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() }`;
     const {stdout} = await promisify(execFile)(ps, ["-NoProfile", "-NonInteractive", "-Command", script], {windowsHide:true, timeout:8000});
     rows = stdout.trim().split(/\r?\n/).map(line => {
       const [pid, parent, born] = line.trim().split(/\s+/).map(Number);
@@ -128,7 +149,7 @@ async function nativeProcessTimes(): Promise<Map<number, NativeProcess>> {
   return new Map(rows.map(row => [row.pid, row]));
 }
 
-export async function claudeSessionForTerminal(config: string, terminalPid: number, cwd: string): Promise<string | undefined> {
+export async function claudeSessionForTerminal(config: string, terminalPid: number, cwd: string, expectedPid?: number): Promise<string | undefined> {
   if (!["linux", "darwin", "win32"].includes(process.platform)) return undefined;
   const folder = path.join(config, "sessions");
   const entries = await fs.readdir(folder).catch(() => [] as string[]);
@@ -140,8 +161,9 @@ export async function claudeSessionForTerminal(config: string, terminalPid: numb
       const record = JSON.parse(await fs.readFile(path.join(folder, name), "utf8"));
       if (`${record.pid}.json` !== name || !SESSION_ID.test(record.sessionId) || typeof record.cwd !== "string" || canonical(record.cwd) !== canonical(cwd)) return undefined;
       let pid = Number(record.pid);
+      if (expectedPid !== undefined && pid !== expectedPid) return undefined;
       if (native) {
-        return registrationOwnsTerminal(native, pid, record.startedAt, terminalPid, process.platform === "darwin" ? 1000 : 1)
+        return registrationOwnsTerminal(native, pid, record.startedAt, terminalPid, process.platform === "darwin" && !expectedPid ? 1000 : 1)
           ? String(record.sessionId).toLowerCase() : undefined;
       }
       for (let depth = 0; depth < 32 && pid > 1; depth++) {
@@ -269,7 +291,7 @@ export async function linuxProviderForTerminal(terminalPid: number, claudeConfig
     argv.pop(); // Linux terminates the last argument with NUL.
     if (path.basename(argv[0]) !== tool) return undefined;
     const sessionId = tool === "agy" ? await agyLockedConversation(pid)
-      : await claudeSessionForTerminal(claudeConfig, terminalPid, cwd);
+      : await claudeSessionForTerminal(claudeConfig, terminalPid, cwd, pid);
     if ((await linuxStat(pid)).start !== job.start || (await linuxStat(terminalPid)).foreground !== pid) return undefined;
     return { tool, pid, cwd, argv, sessionId } as const;
   } catch { return undefined; } // A process or terminal may have just closed.

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { registrationOwnsTerminal, matchWindowsClaudeTerminal, ownerForTerminal, parseOwners, lsofNames, sessionFromOpenFiles } from "../src/sessionDiscovery.ts";
+import { registrationOwnsTerminal, matchNativeClaudeTerminal, ownerForTerminal, parseOwners, lsofNames, sessionFromOpenFiles } from "../src/sessionDiscovery.ts";
 
 const a = "01991234-1234-7123-8123-123456789abc";
 const b = "01991234-1234-7123-8123-123456789def";
@@ -56,14 +56,35 @@ test("Windows Claude terminal discovery matches unique descendant with command l
     { pid: 22, cwd: "C:\\work", startedAt: 2500, sessionId: a },
     { pid: 33, cwd: "C:\\other", startedAt: 2500, sessionId: b },
   ];
-  assert.deepEqual(matchWindowsClaudeTerminal(rows, records, 11), {
+  assert.deepEqual(matchNativeClaudeTerminal(rows, records, 11), {
     tool: "claude",
     pid: 22,
     cwd: "C:\\work",
     commandLine: "claude.exe --model sonnet",
     sessionId: a,
   });
-  assert.equal(matchWindowsClaudeTerminal(rows, records, 99)?.sessionId, b);
-  assert.equal(matchWindowsClaudeTerminal(rows, records, 44), undefined);
-  assert.equal(matchWindowsClaudeTerminal(rows, [...records, { pid: 22, cwd: "C:\\work", startedAt: 2600, sessionId: b }], 11), undefined);
+  assert.equal(matchNativeClaudeTerminal(rows, records, 99)?.sessionId, b);
+  assert.equal(matchNativeClaudeTerminal(rows, records, 44), undefined);
+  assert.equal(matchNativeClaudeTerminal(rows, [...records, { pid: 22, cwd: "C:\\work", startedAt: 2600, sessionId: b }], 11), undefined);
+});
+
+test("a Claude registration for a sibling process cannot identify the foreground job", {
+  skip: !["linux", "darwin"].includes(process.platform),
+}, async () => {
+  const { claudeSessionForTerminal } = await import("../src/sessionDiscovery.ts");
+  const fs = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const root = await fs.mkdtemp(tmpdir() + "/claude-registration-");
+  try {
+    await fs.mkdir(root + "/sessions");
+    const stat = process.platform === "linux" ? await fs.readFile("/proc/self/stat", "utf8") : "";
+    const procStart = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+    await fs.writeFile(root + "/sessions/" + process.pid + ".json", JSON.stringify({
+      pid: process.pid, sessionId: a, startedAt: Date.now(), procStart, cwd: root,
+    }));
+    assert.equal(await claudeSessionForTerminal(root, process.ppid, root, process.pid), a);
+    assert.equal(await claudeSessionForTerminal(root, process.ppid, root, process.pid + 1), undefined);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
 });

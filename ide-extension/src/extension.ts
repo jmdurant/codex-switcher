@@ -9,7 +9,7 @@ import * as vscode from "vscode";
 
 import { classifyCommand, isLastResumeCommand, resumeInvocation, RESUME_TOOLS, sessionIdFromCommand, yoloFromCommand, launchFromCommand, launchFromArgs, providerLaunch, hasShellSafeArguments, type ResumeLaunch, type ResumeTool } from "./session";
 import { CodexReader } from "./codexRpc";
-import { linuxProviderForTerminal, discoverWindowsClaudeSessions, claudeSessionForTerminal, discoverSessions, discoverUnixCodexProcesses, ownerForTerminal } from "./sessionDiscovery";
+import { linuxProviderForTerminal, discoverNativeClaudeSessions, claudeSessionForTerminal, discoverSessions, discoverUnixCodexProcesses, ownerForTerminal } from "./sessionDiscovery";
 import { identifyAutomaticSession } from "./automaticSession";
 import { redrawTerminal } from "./terminalRedraw";
 import { readTerminalBuffer, startTerminalObservation, observeTerminalOutput, resizeTerminalBuffer, resetTerminalBuffer } from "./terminalBuffer";
@@ -515,16 +515,16 @@ async function acceptVerifiedCodexUpdate(terminal: vscode.Terminal, active: Acti
 }
 
 async function refreshProviderTerminals(): Promise<void> {
-  if (process.platform !== "linux" && process.platform !== "win32") return;
+  if (!["linux", "win32", "darwin"].includes(process.platform)) return;
   const config = process.env.CLAUDE_CONFIG_DIR ?? path.join(os.homedir(), ".claude");
-  const windowsClaude = process.platform === "win32" ? await discoverWindowsClaudeSessions(config) : undefined;
+  const nativeClaude = process.platform !== "linux" ? await discoverNativeClaudeSessions(config) : undefined;
   await Promise.all(vscode.window.terminals.map(async terminal => {
     const active = activeExecutions.get(terminal);
     if (active?.tool === "codex" && active.execution) return;
     const terminalPid = await terminal.processId;
     if (!terminalPid) return;
-    const job = process.platform === "win32"
-      ? windowsClaude?.forTerminal(terminalPid)
+    const job = process.platform !== "linux"
+      ? nativeClaude?.forTerminal(terminalPid)
       : await linuxProviderForTerminal(terminalPid, config);
     if (stopped || !enabled() || !vscode.window.terminals.includes(terminal) || activeExecutions.get(terminal) !== active) return;
     if (!job) {
@@ -852,7 +852,8 @@ async function captureRequest(request: BridgeRequest): Promise<void> {
     }
     const terminalPid = active.terminalProcessId ?? await terminal.processId;
     const sessionId = active.tool === "claude" && terminalPid
-      ? await claudeSessionForTerminal(process.env.CLAUDE_CONFIG_DIR ?? path.join(os.homedir(), ".claude"), terminalPid, active.cwd) ?? active.sessionId
+      ? await claudeSessionForTerminal(process.env.CLAUDE_CONFIG_DIR ?? path.join(os.homedir(), ".claude"), terminalPid, active.cwd, active.providerProcessId)
+        ?? (active.execution && !active.providerProcessId ? active.sessionId : undefined)
       : active.sessionId;
     if (activeExecutions.get(terminal) !== active) continue;
     const identity = sessionId ?? `terminal:${terminalPid ?? vscode.window.terminals.indexOf(terminal)}`;

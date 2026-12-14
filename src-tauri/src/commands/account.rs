@@ -231,6 +231,7 @@ pub(crate) async fn coordinated_switch(
     crate::auth::ensure_chatgpt_tokens_fresh(target, TokenUse::Login).await.map_err(|e| e.to_string())?;
     let running = check_codex_processes().await?;
     if require_capture { crate::mcp::check_switch_policy(account_id,!running.can_switch)?; }
+    let before = if running.can_switch { Default::default() } else { super::process::codex_births().await? };
     let preparation = if running.can_switch { None } else { Some(prepare_ide_resume("codex".into()).await?) };
     let mut stopped_captured_processes = false;
     let result = async {
@@ -241,7 +242,7 @@ pub(crate) async fn coordinated_switch(
             if require_capture { crate::mcp::check_switch_policy(account_id,true)?; }
             let id = preparation.as_ref().and_then(|p|p.request_id.as_deref()).ok_or("Missing resume capture")?;
             let terminals = super::ide_bridge::captured_terminal_sessions(id, "codex").map_err(|e|e.to_string())?.into_iter().map(|(pid, _)| pid).collect::<Vec<_>>();
-            let killed = super::process::kill_captured_codex_processes(terminals.clone()).await?;
+            let killed = super::process::kill_captured_codex_processes(terminals.clone(), before).await?;
             stopped_captured_processes = !killed.killed_pids.is_empty();
             if !killed.failed_pids.is_empty() { return Err("Some Codex processes could not be stopped".into()); }
             let mut stopped = false;
