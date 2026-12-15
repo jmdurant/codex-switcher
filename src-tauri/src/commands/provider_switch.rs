@@ -1,8 +1,8 @@
 //! Manual switch for a running Claude or agy CLI. The desktop UI and tray
-//! share this path. Standalone terminals and editor processes block closure.
+//! share this path. Only verified linked CLI processes are eligible for closure.
 use super::{account::SWITCH_SEQUENCE_LOCK, ide_bridge, process};
 use crate::auth::{antigravity, antigravity_cli, claude};
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use std::collections::{BTreeMap, HashSet};
 
 use crate::auth::provider_login::ProviderLogin as Provider;
@@ -18,13 +18,8 @@ impl Provider {
     fn jobs(self) -> Result<BTreeMap<u32, String>> {
         let pids = match self {
             Self::Claude => claude::running_pids()?,
-            Self::Agy => {
-                let blockers = antigravity_cli::switch_blockers()?;
-                if let Some((pid, _)) = blockers.iter().find(|(_, cli)| !cli) {
-                    bail!("Antigravity IDE (PID {pid}) is using the shared login. Close the IDE before switching agy accounts.");
-                }
-                blockers.into_iter().map(|(pid, _)| pid).collect()
-            }
+            Self::Agy => antigravity_cli::switch_blockers()?.into_iter()
+                .filter_map(|(pid, cli)| cli.then_some(pid)).collect(),
         };
         pids.into_iter()
             .map(|pid| {
@@ -154,8 +149,8 @@ impl Provider {
 
     fn activate(self, id: &str) -> Result<()> {
         match self {
-            Self::Claude => claude::switch(id),
-            Self::Agy => antigravity::switch_antigravity_account(id, false).map(|_| ()),
+            Self::Claude => claude::switch_after_capture(id),
+            Self::Agy => antigravity::switch_agy_after_capture(id),
         }
     }
 }
@@ -163,6 +158,7 @@ impl Provider {
 fn match_terminals(
     pids: impl Iterator<Item = u32>,
     terminals: &[u32],
+    require_all: bool,
     mut owns: impl FnMut(u32, u32) -> Result<bool>,
 ) -> Result<Vec<(u32, u32)>> {
     let mut pairs = Vec::new();
@@ -173,6 +169,7 @@ fn match_terminals(
                 matches.push(terminal);
             }
         }
+        if !require_all && matches.is_empty() { continue; }
         ensure!(matches.len() == 1, "PID {pid} has no unique linked IDE terminal. Close its terminal or background session before switching.");
         let terminal = matches[0];
         ensure!(
@@ -279,22 +276,30 @@ async fn coordinated(provider: Provider, account_id: String, quota_source: Optio
         tokio::task::spawn_blocking(activate).await??;
         return Ok("Account switched.".into());
     }
-    let preparation = ide_bridge::prepare_ide_resume(provider.name().into())
-        .await
-        .map_err(anyhow::Error::msg)?;
-    let request = preparation.request_id.context(format!("No linked {} IDE session. Close the running standalone terminals or link them in a supported IDE before switching.", provider.name()))?;
+    let preparation = match ide_bridge::prepare_ide_resume(provider.name().into()).await {
+        Ok(preparation) => Some(preparation),
+        Err(error) if quota_handoff => return Err(anyhow!(error)),
+        Err(_) => None,
+    };
+    let Some((preparation, request)) = preparation.as_ref()
+        .and_then(|p| p.request_id.as_deref().map(|id| (p, id))) else {
+        ensure!(!quota_handoff, "No linked IDE session for automatic handoff.");
+        tokio::task::spawn_blocking(activate).await??;
+        return Ok("Account switched. Restart open sessions to use the new login.".into());
+    };
+    let running_count = before.len();
     let mut stopped = Vec::new();
     let mut continue_session = None;
-    let result: Result<()> = async {
+    let capture_result: Result<()> = async {
         ensure!(
-            preparation.diagnostics.is_empty(),
+            !quota_handoff || preparation.diagnostics.is_empty(),
             "{}",
             preparation.diagnostics.join(" ")
         );
         if quota_handoff {
-            ide_bridge::require_claude_copy_support(&request)?;
+            ide_bridge::require_claude_copy_support(request)?;
         }
-        let sessions = ide_bridge::captured_terminal_sessions(&request, provider.name())?;
+        let sessions = ide_bridge::captured_terminal_sessions(request, provider.name())?;
         ensure!(
             sessions
                 .iter()
@@ -322,7 +327,7 @@ async fn coordinated(provider: Provider, account_id: String, quota_source: Optio
                     process::captured_terminals_cover(&[pid], &[terminal])
                         .map_err(anyhow::Error::msg)
                 };
-                let pairs = match_terminals(remaining.keys().copied(), &terminals, owns)?;
+                let pairs = match_terminals(remaining.keys().copied(), &terminals, quota_handoff, owns)?;
                 let verify = |pid: u32, terminal: u32, jobs: &BTreeMap<u32, String>| {
                     let id = sessions
                         .iter()
@@ -359,7 +364,7 @@ async fn coordinated(provider: Provider, account_id: String, quota_source: Optio
                     closed.push(terminal);
                     remaining.remove(&pid);
                 }
-                activate()
+                Ok(())
             })();
             (closed, result)
         })
@@ -368,15 +373,21 @@ async fn coordinated(provider: Provider, account_id: String, quota_source: Optio
         result
     }
     .await;
+    // A manual switch can proceed without a usable capture. After a partial
+    // closure, resume the stopped sessions on the original account instead.
+    let result = match capture_result {
+        Err(error) if quota_handoff || !stopped.is_empty() => Err(error),
+        _ => tokio::task::spawn_blocking(activate).await.unwrap_or_else(|error| Err(error.into())),
+    };
     if !stopped.is_empty() && stopped.len() != preparation.captured_sessions {
-        ide_bridge::retain_stopped_sessions(&request, &stopped)?;
+        ide_bridge::retain_stopped_sessions(request, &stopped)?;
     }
     let handoff = if quota_handoff && result.is_ok() {
         ide_bridge::SwitchHandoff::Claude { reporter: continue_session }
     } else {
         ide_bridge::SwitchHandoff::None
     };
-    let completion = ide_bridge::finish_ide_resume(&request, !stopped.is_empty(), false, handoff)
+    let completion = ide_bridge::finish_ide_resume(request, !stopped.is_empty(), false, handoff)
         .await
         .map_err(|err| {
             anyhow!(
@@ -395,10 +406,16 @@ async fn coordinated(provider: Provider, account_id: String, quota_source: Optio
             format!("Resume requested for {} closed sessions.", stopped.len())
         }
     })?;
+    if stopped.is_empty() {
+        return Ok("Account switched. Restart open sessions to use the new login.".into());
+    }
     let count = completion.resumed_sessions;
+    let restart = if stopped.len() < running_count {
+        " Restart unlinked sessions to use the new login."
+    } else { "" };
     let noun = if count == 1 { "session" } else { "sessions" };
     Ok(format!(
-        "Account switched. Resume requested for {count} linked IDE {noun}."
+        "Account switched. Resume requested for {count} linked IDE {noun}.{restart}"
     ))
 }
 
@@ -426,9 +443,17 @@ mod tests {
 
     use super::*;
     #[test]
+    fn manual_switch_only_closes_linked_sessions() {
+        let jobs = [11, 21];
+        let pairs = match_terminals(jobs.into_iter(), &[1], false, |pid, t| Ok(pid / 10 == t)).unwrap();
+        assert_eq!(pairs, [(11, 1)]);
+        assert!(match_terminals(jobs.into_iter(), &[], false, |_, _| Ok(false)).unwrap().is_empty());
+    }
+
+    #[test]
     fn closure_requires_one_exact_terminal_for_every_process() {
         let run = |jobs: &[u32], terminals: &[u32]| {
-            match_terminals(jobs.iter().copied(), terminals, |pid, t| Ok(pid / 10 == t))
+            match_terminals(jobs.iter().copied(), terminals, true, |pid, t| Ok(pid / 10 == t))
         };
         assert_eq!(run(&[11, 21], &[1, 2]).unwrap(), [(11, 1), (21, 2)]);
         assert!(run(&[11, 21], &[1]).is_err());

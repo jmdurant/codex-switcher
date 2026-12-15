@@ -38,7 +38,8 @@ export function ClaudeUsageView({ usage, inactive = false }: { usage: ClaudeUsag
   </div>;
 }
 
-export function ClaudeAccounts({ autoEnabled, onAutoStatus, sort, sortControl }: {
+export function ClaudeAccounts({ confirmAccountSwitch, autoEnabled, onAutoStatus, sort, sortControl }: {
+  confirmAccountSwitch: boolean;
   sort: AccountSort;
   sortControl: ReactNode;
   autoEnabled: boolean;
@@ -67,7 +68,7 @@ export function ClaudeAccounts({ autoEnabled, onAutoStatus, sort, sortControl }:
   const refreshTray = () => {
     if (desktop) void invokeBackend("refresh_claude_tray").catch(() => undefined);
   };
-  const ideResume = useProviderIdeResume("claude");
+  const ideResume = useProviderIdeResume("claude", confirmAccountSwitch);
   const auto = useProviderAutoSwitch(
     autoEnabled,
     desktop && state?.usage_tracking_enabled === true && state.accounts.length >= 2,

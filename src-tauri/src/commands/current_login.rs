@@ -1,5 +1,6 @@
 //! Discover the local Codex login without changing its credentials or processes.
 
+use super::daemon_auth::{self, DaemonLogin};
 use crate::{
     auth::{
         import_from_auth_json_contents, load_accounts, read_current_auth, with_accounts_store,
@@ -12,6 +13,7 @@ pub struct CurrentCodexLogin {
     pub account: AccountInfo,
     pub is_managed: bool,
     pub runtime_verified: bool,
+    pub runtime_signed_out: bool,
     pub runtime_error: Option<String>,
 }
 
@@ -104,10 +106,11 @@ pub async fn get_current_codex_login() -> Result<Option<CurrentCodexLogin>, Stri
         .accounts
         .iter()
         .find(|account| same_login(account, &live));
-    let verification = super::daemon_auth::verify_active(&live).await;
-    let (runtime_verified, runtime_error) = match verification {
-        Ok(verified) => (verified, None),
-        Err(error) => (false, Some(format!("The Codex daemon login could not be verified: {error}. Activate the intended account again."))),
+    let (runtime_verified, runtime_signed_out, runtime_error) = match daemon_auth::verify_active(&live).await {
+        Ok(DaemonLogin::Verified) => (true, false, None),
+        Ok(DaemonLogin::Unavailable) => (false, false, None),
+        Ok(DaemonLogin::SignedOut) => (false, true, Some("Auto-switch is paused while the Codex daemon is signed out.".into())),
+        Err(error) => (false, false, Some(format!("The Codex daemon login could not be verified: {error}. Activate the intended account again."))),
     };
     Ok(Some(CurrentCodexLogin {
         account: AccountInfo::from_stored(
@@ -116,6 +119,7 @@ pub async fn get_current_codex_login() -> Result<Option<CurrentCodexLogin>, Stri
         ),
         is_managed: existing.is_some(),
         runtime_verified,
+        runtime_signed_out,
         runtime_error,
     }))
 }

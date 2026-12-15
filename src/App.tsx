@@ -249,7 +249,7 @@ function App() {
   const [switchingId, setSwitchingId] = useState<string | null>(null);
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
   const [processInfo, setProcessInfo] = useState<CodexProcessInfo | null>(null);
-  const [pendingTraySwitchAccountId, setPendingTraySwitchAccountId] = useState<string | null>(null);
+  const [pendingSwitchAccountId, setPendingSwitchAccountId] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isOpeningCodex, setIsOpeningCodex] = useState(false);
   const [isExportingSlim, setIsExportingSlim] = useState(false);
@@ -298,8 +298,10 @@ function App() {
   const [closeBehaviorDontAskAgain, setCloseBehaviorDontAskAgain] = useState(false);
   const [isCompletingCloseBehavior, setIsCompletingCloseBehavior] = useState(false);
 
-  // App settings: open-after-switch, launch-at-login, start-minimized
+  // Desktop app settings
   const [openCodexAfterSwitch, setOpenCodexAfterSwitch] = useState(false);
+  const [confirmAccountSwitch, setConfirmAccountSwitch] = useState(true);
+  const [savingConfirmAccountSwitch, setSavingConfirmAccountSwitch] = useState(false);
   const [launchAtLogin, setLaunchAtLogin] = useState(false);
   const [startMinimized, setStartMinimized] = useState(false);
   const [continueInterruptedGoals, setContinueInterruptedGoals] = useState(true);
@@ -523,10 +525,11 @@ function App() {
   // Load app settings on mount — handlers are defined after showWarmupToast/formatWarmupError below
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    invokeBackend<{ openCodexAfterSwitch: boolean; launchAtLogin: boolean; startMinimized: boolean; continueInterruptedGoals: boolean }>(
+    invokeBackend<{ confirmCodexSwitch: boolean; openCodexAfterSwitch: boolean; launchAtLogin: boolean; startMinimized: boolean; continueInterruptedGoals: boolean }>(
       "get_app_settings"
     ).then((s) => {
       setOpenCodexAfterSwitch(s.openCodexAfterSwitch);
+      setConfirmAccountSwitch(s.confirmCodexSwitch);
       setLaunchAtLogin(s.launchAtLogin);
       setStartMinimized(s.startMinimized);
       setContinueInterruptedGoals(s.continueInterruptedGoals);
@@ -638,9 +641,9 @@ function App() {
           showWarmupToast("Could not check running Codex sessions. Try again.", true);
           return false;
         }
-        if (!latestProcessInfo.can_switch) {
+        if (!latestProcessInfo.can_switch && confirmAccountSwitch) {
           trace?.("switch_aborted", { reason: "running_codex_requires_confirmation", processCount: latestProcessInfo.count });
-          setPendingTraySwitchAccountId(accountId);
+          setPendingSwitchAccountId(accountId);
           setForceCloseConfirmOpen(true);
           return false;
         }
@@ -722,6 +725,20 @@ function App() {
       showWarmupToast(`Failed to save setting: ${formatWarmupError(err)}`, true);
     }
   }, [openCodexAfterSwitch, formatWarmupError, showWarmupToast]);
+
+  const handleToggleConfirmAccountSwitch = async (checked: boolean) => {
+    setSavingConfirmAccountSwitch(true);
+    try {
+      const settings = await invokeBackend<{ confirmCodexSwitch: boolean }>("set_app_settings", {
+        confirmCodexSwitch: checked,
+      });
+      setConfirmAccountSwitch(settings.confirmCodexSwitch);
+    } catch (err) {
+      showWarmupToast(`Failed to save setting: ${formatWarmupError(err)}`, true);
+    } finally {
+      setSavingConfirmAccountSwitch(false);
+    }
+  };
 
   const handleToggleContinueInterruptedGoals = useCallback(async () => {
     const next = !continueInterruptedGoals;
@@ -814,17 +831,17 @@ function App() {
         const latestProcessInfo = await checkProcesses();
         const accountId = event.payload?.accountId;
 
-        if (accountId && latestProcessInfo && !latestProcessInfo.can_switch) {
-          setPendingTraySwitchAccountId(accountId);
+        if (accountId && latestProcessInfo && !latestProcessInfo.can_switch && confirmAccountSwitch) {
+          setPendingSwitchAccountId(accountId);
           setForceCloseConfirmOpen(true);
           return;
         }
 
-        if (accountId && latestProcessInfo?.can_switch) {
+        if (accountId && latestProcessInfo) {
           try {
             setSwitchingId(accountId);
             const outcome = await switchAccount(accountId, false);
-            setPendingTraySwitchAccountId(null);
+            setPendingSwitchAccountId(null);
             showWarmupToast(outcome.warning ?? "Account activated and verified from tray.");
           } catch (err) {
             console.error("Failed to retry tray account switch:", err);
@@ -860,7 +877,7 @@ function App() {
         setCloseBehaviorPromptOpen(true);
       }
     );
-  }), [checkProcesses, formatWarmupError, setForceCloseConfirmOpen, showWarmupToast, switchAccount]);
+  }), [checkProcesses, confirmAccountSwitch, formatWarmupError, setForceCloseConfirmOpen, showWarmupToast, switchAccount]);
 
   const handleCloseBehaviorChoice = useCallback(
     async (mode: DockDisplayMode) => {
@@ -882,17 +899,14 @@ function App() {
   );
 
   const handleForceCloseConfirm = async () => {
-    const accountId = pendingTraySwitchAccountId;
+    const accountId = pendingSwitchAccountId;
     if (!accountId) {
       await forceCloseCodexProcesses();
       return;
     }
-    try {
-      const switched = await handleSwitch(accountId, true);
-      if (switched) showWarmupToast("Shared login switched; captured IDE sessions were sent resume requests.");
-    } finally {
-      setPendingTraySwitchAccountId(null);
-    }
+    setPendingSwitchAccountId(null);
+    setForceCloseConfirmOpen(false);
+    await handleSwitch(accountId, true);
   };
 
   const handleWarmupAccount = async (accountId: string, accountName: string) => {
@@ -1366,11 +1380,11 @@ function App() {
   const activeAccount = accounts.find((a) => a.is_active);
   const otherAccounts = accounts.filter((a) => !a.is_active);
   const hasRunningProcesses = processInfo && processInfo.count > 0;
-  const pendingTraySwitchAccount = useMemo(
-    () => accounts.find((account) => account.id === pendingTraySwitchAccountId),
-    [accounts, pendingTraySwitchAccountId]
+  const pendingSwitchAccount = useMemo(
+    () => accounts.find((account) => account.id === pendingSwitchAccountId),
+    [accounts, pendingSwitchAccountId]
   );
-  const forceCloseConfirmLabel = pendingTraySwitchAccount
+  const forceCloseConfirmLabel = pendingSwitchAccountId
     ? "Switch shared login"
     : "Force close running Codex processes";
 
@@ -1599,7 +1613,7 @@ function App() {
                       {hasRunningProcesses && (
                         <button
                           onClick={() => {
-                            setPendingTraySwitchAccountId(null);
+                            setPendingSwitchAccountId(null);
                             setForceCloseConfirmOpen(true);
                           }}
                           disabled={isForceClosingCodex}
@@ -1899,6 +1913,16 @@ function App() {
                             />
                           </label>
                         )}
+                        <label className="flex items-center justify-between gap-3 rounded-lg px-3 py-2 text-sm cursor-pointer hover:bg-gray-100 dark:hover:bg-neutral-900">
+                          <span className="dark:text-white">Confirm account switches while Codex, Claude Code, or agy is running</span>
+                          <input
+                            type="checkbox"
+                            checked={confirmAccountSwitch}
+                            disabled={savingConfirmAccountSwitch}
+                            onChange={(event) => void handleToggleConfirmAccountSwitch(event.currentTarget.checked)}
+                            className="h-4 w-4 shrink-0 accent-gray-900 dark:accent-gray-100 disabled:opacity-50"
+                          />
+                        </label>
                         <label className="flex items-center justify-between rounded-lg px-3 py-2 text-sm cursor-pointer hover:bg-gray-100 dark:hover:bg-neutral-900">
                           <span className="dark:text-white">Open Codex after switch</span>
                           <input
@@ -2222,7 +2246,7 @@ function App() {
                         account={activeAccount}
                         onCompare={() => setCompareOpen(true)}
                         statsRefreshVersion={statsRefreshVersions[activeAccount.id] ?? 0}
-                        onSwitch={(force) => void handleSwitch(activeAccount.id, force)}
+                        onSwitch={() => void handleSwitch(activeAccount.id)}
                         onWarmup={() =>
                           handleWarmupAccount(activeAccount.id, activeAccount.name)
                         }
@@ -2264,7 +2288,7 @@ function App() {
                           key={account.id}
                           account={account}
                           statsRefreshVersion={statsRefreshVersions[account.id] ?? 0}
-                          onSwitch={(force) => void handleSwitch(account.id, force)}
+                          onSwitch={() => void handleSwitch(account.id)}
                           onWarmup={() => handleWarmupAccount(account.id, account.name)}
                           onDelete={() => handleDelete(account.id)}
                           onRefresh={() =>
@@ -2301,7 +2325,7 @@ function App() {
           </section>
           <div className="grid min-w-0 gap-y-3">
             <AutoWarmupAllContext.Provider value={autoWarmupAllEnabled}>
-              <ClaudeAccounts sort={otherAccountsSort} sortControl={
+              <ClaudeAccounts confirmAccountSwitch={confirmAccountSwitch} sort={otherAccountsSort} sortControl={
                 <label className="flex min-w-0 items-center gap-1.5 text-xs text-gray-600 dark:text-gray-300">
                   Sort
                   <select value={otherAccountsSort} onChange={event => setOtherAccountsSort(event.target.value as AccountSort)}
@@ -2310,7 +2334,7 @@ function App() {
                   </select>
                 </label>
               } autoEnabled={claudeAutoEnabled} onAutoStatus={setClaudeAutoStatus} />
-              <AntigravityAccounts sort={otherAccountsSort} autoEnabled={agyAutoEnabled} onAutoStatus={setAgyAutoStatus} />
+              <AntigravityAccounts confirmAccountSwitch={confirmAccountSwitch} sort={otherAccountsSort} autoEnabled={agyAutoEnabled} onAutoStatus={setAgyAutoStatus} />
             </AutoWarmupAllContext.Provider>
           </div>
         </div>
@@ -2351,32 +2375,32 @@ function App() {
           <div className="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-2xl w-full max-w-md mx-4 shadow-xl">
             <div className="p-5 border-b border-gray-100 dark:border-gray-800">
               <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">
-                {pendingTraySwitchAccount ? "Switch the shared Codex login?" : "Force close running Codex processes?"}
+                {pendingSwitchAccountId ? "Switch the shared Codex login?" : "Force close running Codex processes?"}
               </h2>
             </div>
             <div className="p-5 space-y-3">
               <p className="text-sm text-gray-600 dark:text-gray-300">
-                {pendingTraySwitchAccount
+                {pendingSwitchAccountId
                   ? "All clients using the same Codex daemon will share the new login. Only captured, saved IDE conversations will be stopped and resumed. Other sessions stay running."
                   : `This will force close ${processInfo?.count ?? 0} running Codex processes.`}
               </p>
-              {pendingTraySwitchAccount && (
+              {pendingSwitchAccount && (
                 <p className="text-sm text-gray-600 dark:text-gray-300">
                   AI Account Switcher will switch to{" "}
                   <span className="font-medium text-gray-900 dark:text-gray-100">
-                    {pendingTraySwitchAccount.name}
+                    {maskedAccounts.has(pendingSwitchAccount.id) ? "this account" : pendingSwitchAccount.name}
                   </span>
                   .
                 </p>
               )}
-              {!pendingTraySwitchAccount && <p className="text-sm text-red-600 dark:text-red-300">
+              {!pendingSwitchAccountId && <p className="text-sm text-red-600 dark:text-red-300">
                 Unsaved Codex work may be lost.
               </p>}
             </div>
             <div className="flex justify-end gap-3 p-5 border-t border-gray-100 dark:border-gray-800">
               <button
                 onClick={() => {
-                  setPendingTraySwitchAccountId(null);
+                  setPendingSwitchAccountId(null);
                   setForceCloseConfirmOpen(false);
                 }}
                 disabled={isForceClosingCodex}

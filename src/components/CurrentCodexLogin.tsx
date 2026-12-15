@@ -6,6 +6,7 @@ interface DetectedLogin {
   account: AccountInfo;
   is_managed: boolean;
   runtime_verified?: boolean;
+  runtime_signed_out?: boolean;
   runtime_error?: string | null;
 }
 
@@ -59,7 +60,8 @@ export function CurrentCodexLogin({ accountsRevision, maskedAccountIds, onCaptur
   };
 
   if (!isTauriRuntime() || login === undefined) return null;
-  if (login?.is_managed && login.account.is_active && !login.runtime_error && !error) return null;
+  const runtimeWarning = login?.runtime_signed_out ? null : login?.runtime_error;
+  if (login?.is_managed && login.account.is_active && !runtimeWarning && !error) return null;
   const masked = login?.is_managed && maskedAccountIds.has(login.account.id);
   return (
     <section className="mb-2 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-gray-200 bg-gray-50 px-4 py-3 dark:border-gray-800 dark:bg-gray-900" aria-label="Current Codex login">
@@ -74,7 +76,7 @@ export function CurrentCodexLogin({ accountsRevision, maskedAccountIds, onCaptur
           </p>
         )}
         {error && <p className="mt-1 text-sm text-red-600 dark:text-red-300" role="alert">{error}</p>}
-        {login?.runtime_error && <p className="mt-1 text-sm text-amber-700 dark:text-amber-300" role="alert">{login.runtime_error}</p>}
+        {runtimeWarning && <p className="mt-1 text-sm text-amber-700 dark:text-amber-300" role="alert">{runtimeWarning}</p>}
       </div>
       {login && (login.is_managed && login.account.is_active ? (
         <span className="text-xs text-gray-500 dark:text-gray-400">Already added · Selected</span>

@@ -182,17 +182,19 @@ pub fn should_prompt_for_close_behavior() -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct FrontendAppSettings {
     pub open_codex_after_switch: bool,
+    pub confirm_codex_switch: bool,
     pub launch_at_login: bool,
     pub start_minimized: bool,
     pub continue_interrupted_goals: bool,
 }
 
-/// Return settings the frontend needs (open-after-switch, launch-at-login, start-minimized).
+/// Return settings used by the desktop frontend.
 #[tauri::command]
 pub fn get_app_settings() -> FrontendAppSettings {
     let s = load_app_settings().unwrap_or_default();
     FrontendAppSettings {
         open_codex_after_switch: s.open_codex_after_switch,
+        confirm_codex_switch: s.confirm_codex_switch,
         launch_at_login: s.launch_at_login,
         start_minimized: s.start_minimized,
         continue_interrupted_goals: s.continue_interrupted_goals,
@@ -204,6 +206,7 @@ pub fn get_app_settings() -> FrontendAppSettings {
 pub async fn set_app_settings(
     app: AppHandle,
     open_codex_after_switch: Option<bool>,
+    confirm_codex_switch: Option<bool>,
     launch_at_login: Option<bool>,
     start_minimized: Option<bool>,
     continue_interrupted_goals: Option<bool>,
@@ -212,6 +215,9 @@ pub async fn set_app_settings(
 
     if let Some(v) = open_codex_after_switch {
         settings.open_codex_after_switch = v;
+    }
+    if let Some(v) = confirm_codex_switch {
+        settings.confirm_codex_switch = v;
     }
     if let Some(v) = start_minimized {
         settings.start_minimized = v;
@@ -237,6 +243,7 @@ pub async fn set_app_settings(
 
     Ok(FrontendAppSettings {
         open_codex_after_switch: settings.open_codex_after_switch,
+        confirm_codex_switch: settings.confirm_codex_switch,
         launch_at_login: settings.launch_at_login,
         start_minimized: settings.start_minimized,
         continue_interrupted_goals: settings.continue_interrupted_goals,

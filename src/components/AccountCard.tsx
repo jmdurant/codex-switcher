@@ -14,7 +14,7 @@ interface AccountCardProps {
   account: AccountWithUsage;
   onCompare?: () => void;
   statsRefreshVersion?: number;
-  onSwitch: (force?: boolean) => void;
+  onSwitch: () => void;
   onWarmup: () => Promise<void>;
   onDelete: () => void;
   onRefresh: () => Promise<unknown>;
@@ -127,7 +127,6 @@ export function AccountCard({
   const [editName, setEditName] = useState(account.name);
   const [resetCredits, setResetCredits] = useState<AccountResetCredits | null>(null);
   const [resetCreditsStale, setResetCreditsStale] = useState(false);
-  const [confirmRunningSwitch, setConfirmRunningSwitch] = useState(false);
   const [statsOpen, setStatsOpen] = useState<boolean>(() => {
     if (typeof window === "undefined") return account.is_active;
     try {
@@ -412,68 +411,17 @@ export function AccountCard({
 
       {/* Actions */}
       <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
-        <>
-            <button
-              onClick={() => {
-                if (codexRunning) {
-                  setConfirmRunningSwitch(true);
-                } else {
-                  onSwitch();
-                }
-              }}
-              disabled={switching}
-              className={`shrink-0 h-9 px-4 flex items-center justify-center text-sm font-medium rounded-lg transition-colors disabled:opacity-50 whitespace-nowrap ${
-                codexRunning
-                  ? "bg-amber-600 hover:bg-amber-700 text-white"
-                  : "bg-gray-900 hover:bg-gray-800 dark:bg-gray-100 dark:hover:bg-gray-200 text-white dark:text-gray-900"
-              }`}
-              title={codexRunning ? "Codex is running — click to force-close and switch" : undefined}
-            >
-              {switching ? "Activating..." : account.is_active ? (codexRunning ? "Activate & Close" : "Activate") : codexRunning ? "Switch & Close" : "Switch"}
-            </button>
-
-            {/* Confirmation dialog when Codex is running */}
-            {confirmRunningSwitch && (
-              <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50">
-                <div className="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-2xl w-full max-w-md mx-4 shadow-xl">
-                  <div className="p-5 border-b border-gray-100 dark:border-gray-800">
-                    <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">
-                      {account.is_active ? "Activate while Codex is running?" : "Switch while Codex is running?"}
-                    </h2>
-                  </div>
-                  <div className="p-5 space-y-3">
-                    <p className="text-sm text-gray-600 dark:text-gray-300">
-                      Codex will be force-closed and the account will be switched to{" "}
-                      <span className="font-medium text-gray-900 dark:text-gray-100">
-                        {account.name}
-                      </span>
-                      .
-                    </p>
-                    <p className="text-sm text-red-600 dark:text-red-300">
-                      Unsaved Codex work may be lost.
-                    </p>
-                  </div>
-                  <div className="flex justify-end gap-3 p-5 border-t border-gray-100 dark:border-gray-800">
-                    <button
-                      onClick={() => setConfirmRunningSwitch(false)}
-                      className="px-4 py-2.5 text-sm font-medium rounded-lg bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 transition-colors"
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      onClick={() => {
-                        setConfirmRunningSwitch(false);
-                        onSwitch(true);
-                      }}
-                      className="px-4 py-2.5 text-sm font-medium rounded-lg bg-red-600 hover:bg-red-700 text-white transition-colors"
-                    >
-                      {account.is_active ? "Activate shared login" : "Switch shared login"}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            )}
-          </>
+        <button
+          onClick={onSwitch}
+          disabled={switching}
+          className={`shrink-0 h-9 px-4 flex items-center justify-center text-sm font-medium rounded-lg transition-colors disabled:opacity-50 whitespace-nowrap ${
+            codexRunning
+              ? "bg-amber-600 hover:bg-amber-700 text-white"
+              : "bg-gray-900 hover:bg-gray-800 dark:bg-gray-100 dark:hover:bg-gray-200 text-white dark:text-gray-900"
+          }`}
+        >
+          {switching ? "Activating..." : account.is_active ? "Activate" : "Switch"}
+        </button>
         <button
           onClick={() => {
             void onWarmup();

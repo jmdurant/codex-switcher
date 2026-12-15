@@ -305,8 +305,6 @@ pub(crate) fn validate_agy_switch_target(id: &str) -> Result<()> {
     anyhow::ensure!(target.email.is_some() && !BASE64.decode(&target.credential_base64)?.is_empty(),
         "Capture the target agy account before switching");
     let (email, _) = read_agy_login()?;
-    anyhow::ensure!(store.accounts.iter().any(|a| a.agy_cli && a.email.as_ref() == Some(&email)),
-        "Capture the current agy account before switching");
     anyhow::ensure!(target.email.as_ref() != Some(&email), "This agy account is already active");
     Ok(())
 }
@@ -320,7 +318,7 @@ pub fn switch_antigravity_account(account_id: &str, force: bool) -> Result<bool>
         .find(|account| account.id == account_id && account.agy_cli)
         .cloned()
     {
-        return switch_agy_account(&mut store, &_account, None, || Ok(())).map(|()| true);
+        return switch_agy_account(&mut store, &_account, None, super::antigravity_cli::ensure_stopped, || Ok(())).map(|()| true);
     }
     #[cfg(any(windows, target_os = "macos"))]
     if store.pending_agy_account_id.is_some() {
@@ -404,27 +402,27 @@ pub fn switch_antigravity_account(account_id: &str, force: bool) -> Result<bool>
     Ok(false)
 }
 
+pub(crate) fn switch_agy_after_capture(id: &str) -> Result<()> {
+    let _lock = lock_operations()?;
+    let mut store = load_store()?;
+    let target = store.accounts.iter().find(|a| a.agy_cli && a.id == id)
+        .context("Saved agy account not found")?.clone();
+    switch_agy_account(&mut store, &target, None, || Ok(()), || Ok(()))
+}
+
 fn switch_agy_account(
     store: &mut AntigravityAccountsStore,
     target: &AntigravityAccount,
     auto: Option<(&[u8], [Option<u8>; 2])>,
+    check_processes: impl Fn() -> Result<()>,
     recheck: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    use super::antigravity_cli::{ensure_stopped, probe_identity, read_credential, read_usage, replace_credential};
+    use super::antigravity_cli::{probe_identity, read_credential, read_usage, replace_credential};
 
-    ensure_stopped()?;
+    check_processes()?;
     recover_agy_switch(store)?;
     let (live_email, previous) = read_agy_login()?;
-    let target_email = target
-        .email
-        .as_deref()
-        .context("Saved agy account has no verified email")?;
-    anyhow::ensure!(
-        store.accounts.iter().any(|account| {
-            account.agy_cli && account.email.as_deref() == Some(live_email.as_str())
-        }),
-        "Capture the current agy login before switching so it can be restored later"
-    );
+    let target_email = target.email.as_deref().context("Saved agy account has no verified email")?;
     if let Some((expected_credential, _)) = auto {
         anyhow::ensure!(previous == expected_credential, "The agy login changed during the quota check");
     }
@@ -446,7 +444,7 @@ fn switch_agy_account(
         &previous,
         replacement,
         |expected, next| {
-            ensure_stopped()?;
+            check_processes()?;
             replace_credential(expected, next)
         },
         |rollback_credential| {
@@ -455,7 +453,7 @@ fn switch_agy_account(
                 email == target_email,
                 "agy reported a different account than the selected login"
             );
-            ensure_stopped()?;
+            check_processes()?;
             *rollback_credential = read_credential()?;
             if let Some((_, current_headroom)) = auto {
                 let candidate = read_usage(rollback_credential)?.headroom();
@@ -463,7 +461,7 @@ fn switch_agy_account(
                     agy_candidate_has_headroom(current_headroom, candidate),
                     "The candidate agy account lacks verified quota in a monitored model group"
                 );
-                ensure_stopped()?;
+                check_processes()?;
             }
             upsert_agy_account(store, "", email, rollback_credential);
             if let Some(account) = store.accounts.iter_mut().find(|account| account.id == target.id) {
@@ -725,7 +723,7 @@ pub fn auto_switch_agy() -> Result<super::ProviderSwitchOutcome> {
     candidate.agy_auto_checked_at = Some(now);
     let candidate = candidate.clone();
     save_store(&store)?;
-    switch_agy_account(&mut store, &candidate, Some((&credential, headroom)), || Ok(()))?;
+    switch_agy_account(&mut store, &candidate, Some((&credential, headroom)), ensure_stopped, || Ok(()))?;
     Ok(super::ProviderSwitchOutcome::Switched("Switched agy accounts. Start agy to use the selected login.".into()))
 }
 
@@ -745,7 +743,7 @@ pub(crate) fn agent_switch_agy(account_id: &str, expected: &str, recheck: impl F
         .context("Saved agy account not found")?.clone();
     let headroom = read_usage(&credential)?.headroom();
     anyhow::ensure!(headroom.iter().any(Option::is_some), "The current agy login has no complete quota group to compare");
-    switch_agy_account(&mut store, &target, Some((&credential, headroom)), recheck).map_err(|error| {
+    switch_agy_account(&mut store, &target, Some((&credential, headroom)), ensure_stopped, recheck).map_err(|error| {
         if error.to_string().starts_with("Could not restore the previous agy login") {
             anyhow::anyhow!("UNCERTAIN: {error}")
         } else { error }

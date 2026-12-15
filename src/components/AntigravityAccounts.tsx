@@ -148,7 +148,8 @@ function defaultVisibleModelIds(models: AntigravityUsageInfo["models"]): Set<str
   );
 }
 
-export function AntigravityAccounts({ autoEnabled, onAutoStatus, sort }: {
+export function AntigravityAccounts({ confirmAccountSwitch, autoEnabled, onAutoStatus, sort }: {
+  confirmAccountSwitch: boolean;
   sort: AccountSort;
   autoEnabled: boolean;
   onAutoStatus: (result: { checking: boolean; status: string | null }) => void;
@@ -244,7 +245,7 @@ export function AntigravityAccounts({ autoEnabled, onAutoStatus, sort }: {
   const [agyUsageError, setAgyUsageError] = useState<string | null>(null);
   const [refreshingAgy, setRefreshingAgy] = useState(false);
   const [agyRefresh, setAgyRefresh] = useState(0);
-  const agyResume = useProviderIdeResume("agy");
+  const agyResume = useProviderIdeResume("agy", confirmAccountSwitch);
   const auto = useProviderAutoSwitch(
     autoEnabled,
     isTauriRuntime() && agyAccounts.length >= 2,

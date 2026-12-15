@@ -125,14 +125,10 @@ pub async fn add_account_from_auth_json_text(
 #[tauri::command]
 pub async fn switch_account(account_id: String, force: Option<bool>) -> Result<SwitchResumeResult, String> {
     let _guard = SWITCH_SEQUENCE_LOCK.lock().await;
-    if !force.unwrap_or(false) { ensure_codex_not_running()?; }
+    if !force.unwrap_or(false) && crate::auth::load_app_settings().unwrap_or_default().confirm_codex_switch {
+        ensure_codex_not_running()?;
+    }
     coordinated_switch(&account_id, None, false, true).await
-}
-
-pub async fn switch_account_by_id(account_id: &str, force: bool) -> Result<(), String> {
-    let _switch_guard = SWITCH_SEQUENCE_LOCK.lock().await;
-    if !force { ensure_codex_not_running()?; }
-    coordinated_switch(account_id, None, false, true).await.map(|_| ())
 }
 
 pub(crate) static SWITCH_SEQUENCE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -158,7 +154,12 @@ async fn switch_account_inner(account_id: &str, expected_active: Option<&str>, p
         if !selected.is_some_and(|account| super::current_login::same_login(account, &live)) {
             return Err("Codex login changed during switch preparation; automatic activation was cancelled".into());
         }
-        super::daemon_auth::verify_active(&live).await.map_err(|e| e.to_string())?;
+        match super::daemon_auth::verify_active(&live).await.map_err(|e| e.to_string())? {
+            super::daemon_auth::DaemonLogin::SignedOut => {
+                return Err("Auto-switch is paused while the Codex daemon is signed out.".into());
+            }
+            super::daemon_auth::DaemonLogin::Unavailable | super::daemon_auth::DaemonLogin::Verified => {}
+        }
     }
 
     // ChatGPT rotates single-use refresh tokens. Preserve the latest token

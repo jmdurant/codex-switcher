@@ -18,7 +18,7 @@ use crate::{
         get_active_account, get_accounts_file, load_accounts, load_app_settings,
     },
     commands::{
-        is_codex_running_switch_block, restore_main_window, switch_account_by_id,
+        is_codex_running_switch_block, restore_main_window, switch_account,
         window::TRAY_WINDOW,
     },
     types::{AccountsStore, TrayDisplayMode, UsageInfo},
@@ -409,7 +409,7 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
                     return;
                 }
 
-                if let Err(error) = switch_account_by_id(&account_id, false).await {
+                if let Err(error) = switch_account(account_id.clone(), None).await {
                     eprintln!("Failed to switch account from tray: {error}");
                     refresh_menu(&app);
                     if is_codex_running_switch_block(&error) {

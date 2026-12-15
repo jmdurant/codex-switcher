@@ -113,6 +113,13 @@ impl Login {
     fn identity(&self) -> Option<String> {
         identity(&self.account)
     }
+    fn validate_for_switch(&self) -> Result<()> {
+        if self.oauth.is_null() && self.account.is_null() {
+            return Ok(());
+        }
+        self.validate()
+    }
+
     fn validate(&self) -> Result<()> {
         anyhow::ensure!(self.identity().is_some(), "Claude Code account metadata is missing. Run claude auth login, quit Claude Code, then capture again.");
         anyhow::ensure!(self.oauth.get("accessToken").and_then(Value::as_str).is_some_and(|s| !s.is_empty()),
@@ -444,7 +451,7 @@ pub fn state() -> Result<ClaudeState> {
             .and_then(|id| store.accounts.iter().find(|a| &a.id == id))
             .is_some_and(|account| account.login.identity() != current_identity)
     {
-        warning = Some("The saved Claude login differs from the selected account. Capture Session to save the current login before switching.".into());
+        warning = Some("The selected Claude account differs from the local login. Choose Switch to activate a saved account.".into());
     }
     let accounts = store
         .accounts
@@ -690,19 +697,22 @@ pub(crate) fn validate_switch_target(id: &str) -> Result<()> {
     let target = store.accounts.iter().find(|a| a.id == id).context("Saved Claude account not found")?;
     target.login.validate()?;
     anyhow::ensure!(!needs_login(&target.login, Utc::now().timestamp_millis()), "Sign in to the target Claude account again");
-    anyhow::ensure!(before.identity().is_some() && store.accounts.iter().any(|a| a.login.identity() == before.identity()),
-        "Capture the current Claude login before switching");
+    before.validate_for_switch()?;
     anyhow::ensure!(target.login.identity() != before.identity(), "This Claude account is already active");
     Ok(())
 }
 
 pub fn switch(account_id: &str) -> Result<()> {
+    ensure_stopped()?;
+    switch_after_capture(account_id)
+}
+
+pub(crate) fn switch_after_capture(account_id: &str) -> Result<()> {
     let paths = ClaudePaths::current()?;
     let _guard = paths.lock()?;
     if let Some(warning) = override_warning(&paths)? {
         anyhow::bail!(warning);
     }
-    ensure_stopped()?;
     let mut store = load_store(&paths)?;
     recover(&paths, &store)?;
     switch_with(&paths, &mut store, account_id, None, save_store)
@@ -838,19 +848,9 @@ fn switch_with(
     if let Some(identity) = expected_identity {
         anyhow::ensure!(before.identity().as_deref() == Some(identity), "The current Claude login changed during the quota check");
     }
-    // Preserve refreshed credentials by actual identity, even after an external login.
-    if before.validate().is_ok() {
-        if let Some(account) = store
-            .accounts
-            .iter_mut()
-            .find(|v| v.login.identity() == before.identity())
-        {
-            account.login = before.clone();
-        } else {
-            anyhow::bail!("The current Claude login has not been captured. Capture Session before switching so it can be restored later.");
-        }
-    } else {
-        anyhow::ensure!(before.oauth.is_null() && before.account.is_null(), "Claude credentials and account metadata are incomplete. Sign in and capture the current session before switching.");
+    before.validate_for_switch()?;
+    if before.identity().is_some() {
+        upsert_login(store, before.clone(), "");
     }
     let target = store
         .accounts
@@ -1309,11 +1309,24 @@ sed -i 's/"accessToken":[ ]*"b"/"accessToken":"renewed"/' .credentials.json
     }
 
     #[test]
-    fn claude_switch_refuses_to_lose_an_uncaptured_login() {
+    fn claude_switch_saves_an_uncaptured_login_before_replacing_it() {
         let (_dir, paths, mut store) = fixture();
         store.accounts.remove(0);
+        switch_with(&paths, &mut store, "b", None, save_store).unwrap();
+        let saved = load_store(&paths).unwrap();
+        assert!(saved.accounts.iter().any(|a| a.login == login("a", "a")));
+        assert!(read_login(&paths).unwrap().1 == login("b", "b"));
+    }
+
+    #[test]
+    fn claude_switch_accepts_signed_out_but_preserves_incomplete_logins() {
+        let (_dir, paths, mut store) = fixture();
+        write_json(&paths.metadata, &json!({})).unwrap();
         assert!(switch_with(&paths, &mut store, "b", None, save_store).is_err());
-        assert!(read_login(&paths).unwrap().1 == login("a", "a"));
+        assert!(read_login(&paths).unwrap().1.oauth == login("a", "a").oauth);
+        write_json(&paths.config.join(".credentials.json"), &json!({})).unwrap();
+        switch_with(&paths, &mut store, "b", None, save_store).unwrap();
+        assert!(read_login(&paths).unwrap().1 == login("b", "b"));
     }
 
     #[test]

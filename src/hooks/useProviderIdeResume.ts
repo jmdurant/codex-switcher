@@ -10,7 +10,7 @@ export class ProviderResumePending extends Error {}
 
 const CAPTURE_LIFETIME_MS = 4 * 60_000;
 
-export function useProviderIdeResume(tool: "claude" | "agy") {
+export function useProviderIdeResume(tool: "claude" | "agy", confirmAccountSwitch: boolean) {
   const capture = useRef<{ key: string; resume: IdeResumePreparation; expires: number } | null>(null);
   const expiry = useRef<number | undefined>(undefined);
   const [pendingManual, setPendingManual] = useState(false);
@@ -33,13 +33,16 @@ export function useProviderIdeResume(tool: "claude" | "agy") {
   };
   useEffect(() => () => window.clearTimeout(expiry.current), []);
 
+  const switchRunningAccount = (accountId: string) =>
+    invokeBackend<string>("switch_running_provider_account", { provider: tool, accountId });
+
   const run = async (key: string, operation: () => Promise<ProviderSwitchOutcome>): Promise<string> => {
     if (capture.current && (capture.current.key !== key || capture.current.expires <= Date.now())) {
       await finish(false);
     }
     if (key === approved.current) {
       approved.current = null;
-      return invokeBackend<string>("switch_running_provider_account", { provider: tool, accountId: key });
+      return switchRunningAccount(key);
     }
     try {
       const outcome = await operation();
@@ -58,6 +61,7 @@ export function useProviderIdeResume(tool: "claude" | "agy") {
         throw error;
       }
       if (key !== "auto" && isTauriRuntime()) {
+        if (!confirmAccountSwitch) return switchRunningAccount(key);
         setConfirmTarget(key);
         throw new ProviderResumePending("");
       }

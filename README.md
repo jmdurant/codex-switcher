@@ -335,14 +335,15 @@ three platforms.
 The companion can rediscover Claude sessions in restored IDE terminals on
 macOS, Windows, and Linux. On macOS and Linux it checks the foreground job.
 Before closing Claude, the switcher checks the terminal ancestry, process
-start time, and registered conversation again. A mismatch cancels the switch.
+start time, and registered conversation again. A manual switch leaves unverified
+sessions open. Restart them to use the new login.
 
 The **Claude Code** section manages subscription logins on Windows, macOS, and
 Linux/Unix. Sign in using `claude auth login`, quit all Claude Code sessions, and
 choose **Capture Session**. Capturing the same account and organization again
-updates its saved credentials. To use another captured account, quit Claude,
-choose **Switch**, then restart Claude Code. The switcher verifies the saved
-credentials; running sessions must be restarted to load them.
+updates its saved credentials. Choose **Switch** to activate a saved account,
+including when Claude is signed out. The switcher saves a complete current
+login first and requests a resume for verified linked sessions it closes.
 
 Credentials use Claude's standard `.credentials.json` on Windows/Linux and
 Keychain on macOS, with Claude's file fallback when no Keychain entry exists.
@@ -438,17 +439,16 @@ minute and after a switch. The **agy** and **Claude Code** submenus list capture
 accounts and open the account switch in the main window when you select an
 alternative.
 The switcher records the email reported by `agy` and uses it as the default
-account name. Capturing the same email again updates its saved login. After
-capturing the current login and the account you want to use, exit Antigravity
-and `agy`, then click **Switch**. The switcher verifies the selected email
+account name. Capturing the same email again updates its saved login. Click
+**Switch** to save the current agy login and activate a saved account. Restart
+any sessions left open to use the new login. The switcher verifies the selected email
 before marking it active. **Capture IDE** saves an editor session separately.
 **Auto-switch agy accounts** is enabled by default in **Settings → Quota & switching**.
 When `agy usage` reports zero remaining in a quota window for either model group,
 the app verifies that a saved alternative has quota in the reported groups
 before committing the switch.
-Keep the desktop app open. Switching waits for `agy` and Antigravity to exit.
-With the companion extension, click **Switch** while `agy` is still running to
-capture its terminal, then exit and click **Switch** again. Auto-switch captures
+Keep the desktop app open. Auto-switch waits for `agy` and Antigravity to exit.
+With the companion extension, auto-switch captures
 eligible terminal sessions and retries after they exit.
 
 Quit Antigravity desktop, Antigravity IDE, and `agy` before switching. Capture each

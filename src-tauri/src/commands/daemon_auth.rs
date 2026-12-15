@@ -27,6 +27,24 @@ fn verify_identity(account: &StoredAccount, response: &Value) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DaemonLogin {
+    Unavailable,
+    SignedOut,
+    Verified,
+}
+
+fn check_saved_login(account: &StoredAccount, response: &Value) -> Result<DaemonLogin> {
+    // A daemon can be signed out while a standalone Codex client has saved credentials.
+    if response.get("authMethod").is_some_and(Value::is_null)
+        && response.get("authToken").is_some_and(Value::is_null)
+    {
+        return Ok(DaemonLogin::SignedOut);
+    }
+    verify_identity(account, response)?;
+    Ok(DaemonLogin::Verified)
+}
+
 mod runtime {
     use super::*;
     use futures::{SinkExt, StreamExt};
@@ -37,7 +55,7 @@ mod runtime {
     impl<T: AsyncRead + AsyncWrite + Unpin + Send> Transport for T {}
     type Socket = WebSocketStream<Box<dyn Transport>>;
     struct Connection { socket: Socket, _proxy: Option<tokio::process::Child> }
-    struct Request { account: StoredAccount, verify_only: bool, reply: oneshot::Sender<Result<()>> }
+    struct Request { account: StoredAccount, verify_only: bool, reply: oneshot::Sender<Result<DaemonLogin>> }
     struct Client { path: PathBuf, tx: mpsc::Sender<Request> }
     static CLIENT: OnceLock<Mutex<Option<Client>>> = OnceLock::new();
 
@@ -100,9 +118,12 @@ mod runtime {
         Ok(Connection { socket, _proxy: proxy })
     }
 
+    async fn auth_status(socket: &mut Socket) -> Result<Value> {
+        rpc(socket, 3, "getAuthStatus", json!({"includeToken":true,"refreshToken":false})).await
+    }
+
     async fn verify(socket: &mut Socket, account: &StoredAccount) -> Result<()> {
-        let state = rpc(socket, 3, "getAuthStatus", json!({"includeToken":true,"refreshToken":false})).await?;
-        verify_identity(account, &state)
+        verify_identity(account, &auth_status(socket).await?)
     }
 
     async fn handoff(socket: &mut Socket, account: &StoredAccount) -> Result<()> {
@@ -140,11 +161,11 @@ mod runtime {
         Ok(())
     }
 
-    pub(super) async fn activate(account: &StoredAccount, verify_only: bool) -> Result<bool> {
+    pub(super) async fn activate(account: &StoredAccount, verify_only: bool) -> Result<DaemonLogin> {
         let path = socket_path()?;
         let mut guard = CLIENT.get_or_init(|| Mutex::new(None)).lock().await;
         if guard.as_ref().is_none_or(|client| client.path != path || client.tx.is_closed()) {
-            if !super::daemon_running(&path).await? { *guard = None; return Ok(false); }
+            if !super::daemon_running(&path).await? { *guard = None; return Ok(DaemonLogin::Unavailable); }
             let mut connection = tokio::time::timeout(Duration::from_secs(10), connect(&path)).await
                 .context("Codex daemon connection timed out")??;
             let (tx, mut rx) = mpsc::channel::<Request>(4);
@@ -154,8 +175,12 @@ mod runtime {
                     tokio::select! {
                         request = rx.recv() => {
                             let Some(request) = request else { break; };
-                            let result = if request.verify_only { verify(&mut connection.socket, &request.account).await }
-                                else { handoff(&mut connection.socket, &request.account).await };
+                            let result = if request.verify_only {
+                                auth_status(&mut connection.socket).await
+                                    .and_then(|state| check_saved_login(&request.account, &state))
+                            } else {
+                                handoff(&mut connection.socket, &request.account).await.map(|()| DaemonLogin::Verified)
+                            };
                             if result.is_ok() && !request.verify_only { current = Some(request.account); }
                             let failed = result.is_err();
                             let _ = request.reply.send(result);
@@ -179,8 +204,7 @@ mod runtime {
             .map_err(|_| anyhow::anyhow!("Codex account connection closed"))?;
         drop(guard);
         tokio::time::timeout(Duration::from_secs(25), response).await
-            .context("Codex account handoff timed out")?.context("Codex account handoff interrupted")??;
-        Ok(true)
+            .context("Codex account handoff timed out")?.context("Codex account handoff interrupted")?
     }
 
     pub(super) async fn clear() -> Result<()> {
@@ -232,10 +256,10 @@ mod runtime {
 }
 
 pub(crate) async fn activate(account: &StoredAccount) -> Result<bool> {
-    runtime::activate(account, false).await
+    Ok(runtime::activate(account, false).await? == DaemonLogin::Verified)
 }
 
-pub(crate) async fn verify_active(account: &StoredAccount) -> Result<bool> {
+pub(crate) async fn verify_active(account: &StoredAccount) -> Result<DaemonLogin> {
     runtime::activate(account, true).await
 }
 
@@ -299,5 +323,17 @@ mod tests {
     fn same_email_is_not_proof_of_the_selected_workspace_credential() {
         assert!(verify_identity(&account(), &json!({"authToken":"other-token", "account":{"type":"chatgpt","email":"target@example.com"}})).is_err());
         assert!(verify_identity(&account(), &json!({"authToken":"token"})).is_ok());
+    }
+
+    #[test]
+    fn saved_login_status_distinguishes_signed_out_daemon_from_credential_mismatch() {
+        let account = account();
+        let signed_out = json!({"authMethod": null, "authToken": null, "requiresOpenaiAuth": true});
+        assert_eq!(check_saved_login(&account, &signed_out).unwrap(), DaemonLogin::SignedOut);
+        assert!(verify_identity(&account, &signed_out).is_err());
+        assert!(check_saved_login(&account, &json!({"authMethod": "chatgpt", "authToken": null})).is_err());
+        assert!(check_saved_login(&account, &json!({"authMethod": "chatgpt", "authToken": "other-token"})).is_err());
+        assert!(check_saved_login(&account, &json!({})).is_err());
+        assert_eq!(check_saved_login(&account, &json!({"authToken": "token"})).unwrap(), DaemonLogin::Verified);
     }
 }

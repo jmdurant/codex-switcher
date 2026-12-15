@@ -66,6 +66,8 @@ pub struct AppSettings {
     /// When true, Codex is launched automatically after every successful switch.
     #[serde(default = "default_open_codex_after_switch")]
     pub open_codex_after_switch: bool,
+    /// Ask before a manual account switch while Codex is running.
+    pub confirm_codex_switch: bool,
     /// When true, the app registers itself to start at login (Tauri autostart).
     #[serde(default = "default_launch_at_login")]
     pub launch_at_login: bool,
@@ -84,6 +86,7 @@ impl Default for AppSettings {
             dock_display_mode: DockDisplayMode::default(),
             close_behavior_prompt_enabled: true,
             open_codex_after_switch: false,
+            confirm_codex_switch: true,
             launch_at_login: false,
             start_minimized: false,
             continue_interrupted_goals: true,
@@ -564,5 +567,16 @@ mod tests {
         assert!(settings.close_behavior_prompt_enabled);
         assert!(settings.continue_interrupted_goals);
         assert_eq!(serde_json::to_value(&settings).unwrap()["continue_interrupted_goals"], true);
+    }
+
+    #[test]
+    fn codex_switch_confirmation_defaults_on_and_preserves_an_opt_out() {
+        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.confirm_codex_switch);
+
+        let opted_out: AppSettings =
+            serde_json::from_str(r#"{"confirm_codex_switch":false}"#).unwrap();
+        assert!(!opted_out.confirm_codex_switch);
+        assert_eq!(serde_json::to_value(opted_out).unwrap()["confirm_codex_switch"], false);
     }
 }
