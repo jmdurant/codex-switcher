@@ -110,7 +110,7 @@ test("Codex tabbed status reveals its session and closes only the panel opened b
       status: () => { sent.push("status"); screen.write("\x1b[2J\x1b[H› /status"); },
       enter: () => { sent.push("enter"); panel(); },
       nextTab: () => { sent.push("right"); index++; panel(); },
-      closePanel: () => { sent.push("esc"); },
+      closePanel: () => { sent.push("esc"); screen.write("\x1b[2J\x1b[H› \x1b[2mAsk anything\x1b[0m\x1b[1;3H"); },
       verify: async value => value === id,
     }, true);
     assert.equal(result, id);
@@ -170,4 +170,32 @@ test("only the live footer below the Codex composer identifies a thread", async 
     assert.equal(result,undefined);
     assert.equal(closed,panel ? 1 : 0);
   }
+});
+
+test("a queued /status gets its full panel timeout after Codex startup", async () => {
+  const screen = new TerminalScreen(120, 24);
+  try {
+    screen.write("› /status\r\n  Waiting for startup  · esc cancel\x1b[1;10H");
+    const queued = await screen.snapshot();
+    assert.equal(queued.waitingForStartup, true);
+    let state = idle;
+    let polls = 0;
+    let escapes = 0;
+    const result = await identifyAutomaticSession({
+      valid: () => true,
+      read: async () => state,
+      status: () => { state = slash; },
+      enter: () => { state = queued; },
+      wait: async () => {
+        if (state === queued && ++polls === 35) {
+          state = {...status, statusPanel: true, statusTab: "Session"};
+        }
+      },
+      closePanel: () => { escapes++; state = idle; },
+      verify: async value => value === id,
+    }, true, true);
+    assert.equal(result, id);
+    assert.equal(escapes, 1);
+    assert.equal(state, idle);
+  } finally { screen.dispose(); }
 });

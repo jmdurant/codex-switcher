@@ -14,13 +14,15 @@ const compiled = await build({
   entryPoints: [path.resolve("src/extension.ts")], bundle: true, write: false,
   platform: "node", format: "cjs", external: ["vscode"],
   plugins: [{ name: "mock-codex-reader", setup(builder) {
+    builder.onResolve({ filter: /terminalRedraw$/ }, () => ({ path: "redraw", namespace: "redraw-test" }));
+    builder.onLoad({ filter: /.*/, namespace: "redraw-test" }, () => ({ contents: "export async function redrawTerminal() {}" }));
     builder.onResolve({ filter: /codexRpc$/ }, () => ({ path: "reader", namespace: "test" }));
     builder.onLoad({ filter: /.*/, namespace: "test" }, () => ({ contents: `export class CodexReader { async isResumableSession() { return globalThis.resumableTestSession !== false; } async latestTurn() { return globalThis.readTestTurn?.() ?? null; } async interactiveSession() { return { cwd: globalThis.testSessionCwd }; } async isInteractiveSession() { return globalThis.verifyTestSession ? globalThis.verifyTestSession() : true; } async readGoal(id, cwd) { return globalThis.readTestGoal(id, cwd); } dispose() {} }` }));
     builder.onResolve({ filter: /sessionDiscovery$/ }, () => ({ path: "discovery", namespace: "discovery-test" }));
     builder.onLoad({ filter: /.*/, namespace: "discovery-test" }, () => ({ contents: `
       export { ownerForTerminal } from ${JSON.stringify(path.resolve("src/sessionDiscovery.ts"))};
       export async function discoverSessions() { return globalThis.getTestOwners(); }
-      export async function discoverUnixCodexProcesses() { return []; }
+      export async function discoverUnixCodexProcesses() { return globalThis.getUnixProcesses?.() ?? []; }
       export async function linuxProviderForTerminal() { return undefined; }
       export async function discoverNativeClaudeSessions() { return { forTerminal: () => undefined }; }
       export async function claudeSessionForTerminal() { return undefined; }
@@ -211,6 +213,7 @@ async function scenario(options: {
   policy?: "off" | "ask";
   clearAtReady?: boolean; clearAfterPrompt?: boolean; expectCleanup?: boolean;
   networkFailureAtSwitch?: boolean;
+  statusProbe?: boolean;
   ordinary?: boolean; restoreOnly?: boolean; manualTurn?: boolean; draft?: boolean; idleAfterSwitch?: boolean; expectedInput?: string;
 } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "switcher-extension-test-"));
@@ -272,6 +275,8 @@ async function scenario(options: {
     resumableTestSession: !options.unpersisted,
     readTestGoal: (threadId: string) => { if (options.goalUnavailable) throw new Error("goal API unavailable"); return goalCleared || options.ordinary ? null : ({ threadId, objective: "Finish existing task", status, tokenBudget: 10000, tokensUsed: 100, createdAt: 1, ...goalChanges }); },
     readTestTurn: () => (options.manualTurn && resumed) || switchTurnStarted ? {id: requestId, status: "completed"} : options.networkFailureAtSwitch ? { id: requestId, status: "failed", error: { message: "Fatal error: application network permission was revoked" }, completedAt: Math.floor(Date.now() / 1000) } : null,
+    getUnixProcesses: () => options.statusProbe && resumed
+      ? [{ processId: process.pid, ancestors: [11], cwd: root, commandLine: "codex resume " + id }] : [],
     getTestOwners: () => owners,
   });
   try {
@@ -361,6 +366,35 @@ async function scenario(options: {
         return;
       }
       assert.deepEqual(launches[0], ["codex", "resume", id, ...(options.launchMode?.split(" ") ?? [])]);
+      if (options.statusProbe) {
+        const prompt = "\x1b[2J\x1b[H› \x1b[2mAsk anything\x1b[0m\x1b[1;3H";
+        resumed!.push(prompt);
+        await new Promise(resolve => setTimeout(resolve, 30));
+        intervals.get(5000)!();
+        await until(() => sent.length === 1);
+        // The first probe never echoes. Retry on the next discovery pass.
+        await until(() => messages.some(line => line.includes("status_echo_timeout")));
+        intervals.get(5000)!();
+        await until(() => sent.length === 2);
+        resumed!.push("\x1b[2J\x1b[H› /status");
+        await until(() => sent.length === 3);
+        // Model an overlay with the underlying empty composer still visible.
+        resumed!.push(prompt + "\x1b[3;1HSession status\r\nOverview   Configuration   \x1b[4mSession\x1b[0m" +
+          "\r\nSession: " + id + "\r\n←/→ tabs · esc close\x1b[1;3H");
+        await until(() => sent.length === 4);
+        intervals.get(2000)!();
+        await until(() => sent.length === 5);
+        assert.deepEqual(sent, ["/status", "/status", "", "\x1b", "\x1b"]);
+        resumed!.push(prompt);
+        await until(() => messages.some(line => line.includes("Automatically linked Codex PID")));
+        intervals.get(2000)!();
+        await until(() => sent.length === 6);
+        intervals.get(2000)!();
+        await new Promise(resolve => setTimeout(resolve, 20));
+        assert.deepEqual(sent.slice(5), ["continue"]);
+        assert.deepEqual(newlines, [false, false, true, false, false, true]);
+        return;
+      }
       if (options.ordinary || options.idleAfterSwitch) {
         // Render a dim placeholder, exact live footer and cursor after the prompt.
         resumed!.push(`\x1b[2J\x1b[1;1H› \x1b[2mAsk Codex to do anything\x1b[0m\x1b[2;1H${id}\x1b[1;3H`);
@@ -458,6 +492,8 @@ test("Claude automatic handoff continues a captured copy even if another termina
 test("successful switch continues at an empty prompt when goal lookup fails", () => scenario({idleAfterSwitch:true, goalUnavailable:true}));
 test("successful switch resumes a captured goal at an empty prompt", () => scenario({idleAfterSwitch:true, expectedInput:"/goal resume"}));
 test("successful switch continues the conversation when goal continuation is disabled", () => scenario({idleAfterSwitch:true, disabledAtCapture:true}));
+test("switch retries a missed status probe and waits for the panel to close before continuing once",
+  { skip: process.platform === "win32" }, () => scenario({ordinary:true, statusProbe:true}));
 test("successful switch submits continue once for a goal-less Codex session", () => scenario({ordinary:true, expectContinuation:false}));
 test("switch continuation preserves a draft in the resumed terminal", () => scenario({ordinary:true, draft:true}));
 test("a manually started turn prevents duplicate switch continuation", () => scenario({ordinary:true, manualTurn:true}));

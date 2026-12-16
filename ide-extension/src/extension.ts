@@ -242,11 +242,12 @@ const activeExecutions = new Map<vscode.Terminal, ActiveExecution>();
 const terminalExecutions = new Map<vscode.Terminal, vscode.TerminalShellExecution>();
 interface SwitchContinuation {
   previousTurn: string | null;
+  waitingFor?: string;
   checking: boolean;
   sent: boolean;
 }
 
-const resumeAttempts = new Map<vscode.Terminal, { copyId?: string; sessionId?: string; startedAt: number; continuation?: SwitchContinuation; execution?: vscode.TerminalShellExecution; probed?: boolean; verified?: boolean; outcomeBase?: string }>();
+const resumeAttempts = new Map<vscode.Terminal, { copyId?: string; sessionId?: string; startedAt: number; continuation?: SwitchContinuation; execution?: vscode.TerminalShellExecution; probeCount?: number; verified?: boolean; outcomeBase?: string }>();
 
 function warnAboutUnlinkedCodex(terminal: vscode.Terminal, processId: number): void {
   if (unlinkedCodexNotices.get(terminal) === processId) return;
@@ -265,8 +266,9 @@ async function bindAutomatically(terminal: vscode.Terminal, active: ActiveExecut
   if (pending) { await pending; if (!fresh) return; }
   if (!diagnostic && Date.now() < (automaticBindingAfter.get(terminal) ?? 0)) return;
   automaticBindingAfter.set(terminal, Date.now() + 60_000);
+  const pid = active.codexProcessId;
   const valid = () => {
-    if (stopped || !enabled() || !vscode.window.terminals.includes(terminal) || activeExecutions.get(terminal) !== active || !active.codexProcessId) return false;
+    if (stopped || !enabled() || !vscode.window.terminals.includes(terminal) || activeExecutions.get(terminal) !== active || !pid || active.codexProcessId !== pid) return false;
     try { process.kill(active.codexProcessId, 0); return true; } catch { return false; }
   };
   const binding = (async () => {
@@ -652,9 +654,12 @@ function refreshDiscovery(diagnostic = false): Promise<void> {
             path.normalize(active.cwd) === path.normalize(entry.cwd)) {
           usedSessions.add(active.sessionId);
           const attempt = resumeAttempts.get(terminal);
-          if (!footerId && attempt && !attempt.verified && !attempt.probed && Date.now() - attempt.startedAt < 60000 &&
+          if (!footerId && attempt && !attempt.verified && attempt.sessionId === active.sessionId &&
+              attempt.execution === active.execution && (attempt.probeCount ?? 0) < 3 &&
+              !automaticBindings.has(terminal) && Date.now() - attempt.startedAt < 60000 &&
               (await readTerminalBuffer(terminal))?.composer === "empty") {
-            attempt.probed = true;
+            attempt.probeCount = (attempt.probeCount ?? 0) + 1;
+            output.appendLine(`Checking resumed session with /status (attempt ${attempt.probeCount}/3).`);
             await bindAutomatically(terminal, active, true, true);
           }
           if (footerId === active.sessionId && attempt && !attempt.verified && attempt.sessionId === footerId &&
@@ -959,7 +964,33 @@ function checkSwitchContinuations(): void {
       output.appendLine("Switch continuation ended without a confirmed new turn.");
       continue;
     }
-    if (!id || !active?.execution || !attempt.verified || !current()) continue;
+    const waiting = (reason: string) => {
+      if (pending.waitingFor === reason) return;
+      pending.waitingFor = reason;
+      output.appendLine(`Switch continuation waiting for ${reason}.`);
+    };
+    if (!id || !active?.execution || !current()) { waiting("the matching terminal execution"); continue; }
+    if (automaticBindings.has(terminal)) { waiting("the /status check to finish"); continue; }
+    if (!attempt.verified) { waiting("session verification"); continue; }
+    const ready = (screen: Awaited<ReturnType<typeof readTerminalBuffer>>) => {
+      if (automaticBindings.has(terminal) || screen?.statusPanel || screen?.statusTab) {
+        waiting("the /status panel to close");
+        return false;
+      }
+      if (screen?.waitingForStartup) {
+        waiting("Codex startup");
+        return false;
+      }
+      if (screen?.composer !== "empty" || screen.workspaceCreditsDialog) {
+        waiting(`an empty composer (${screen?.composerReason ?? "no live prompt"})`);
+        return false;
+      }
+      if (screen.footerId && screen.footerId !== id) {
+        waiting("the matching session footer");
+        return false;
+      }
+      return true;
+    };
     pending.checking = true;
     void (async () => {
       const turn = await codexReader.latestTurn(id, active.cwd);
@@ -972,14 +1003,13 @@ function checkSwitchContinuations(): void {
       }
       if (pending.sent) return;
       const screen = await readTerminalBuffer(terminal);
-      if (screen?.composer !== "empty" || (screen.footerId && screen.footerId !== id)) return;
+      if (!current() || !ready(screen)) return;
       const [goal, latest] = await Promise.all([
         within(codexReader.readGoal(id, active.cwd), 1500), codexReader.latestTurn(id, active.cwd),
       ]);
       const finalScreen = await readTerminalBuffer(terminal);
       if (!current() || (latest?.id ?? null) !== pending.previousTurn ||
-          latest?.status === "inProgress" || finalScreen?.composer !== "empty" ||
-          (finalScreen.footerId && finalScreen.footerId !== id)) return;
+          latest?.status === "inProgress" || !ready(finalScreen)) return;
       const captured = pendingGoals.get(terminal);
       const resumeGoal = captured && continueGoals() && goal && canContinueGoal(captured.goal, goal, captured.allowBlockedNetworkGoal);
       const command = resumeGoal ? "/goal resume" : "continue";

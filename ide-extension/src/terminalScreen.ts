@@ -11,6 +11,7 @@ export interface TerminalSnapshot {
   footerId?: string;
   statusRevision: number;
   statusPanel?: boolean;
+  waitingForStartup?: boolean;
   workspaceCreditsDialog?: boolean;
   statusTab?: "Overview" | "Configuration" | "Session";
 }
@@ -55,6 +56,7 @@ export class TerminalScreen {
     // Codex 0.174 displays the session ID on the third tab. Only recognize
     // the current viewport, with the panel title, footer, and selected tab.
     const viewport = lines.slice(-this.terminal.rows);
+    const waitingForStartup = viewport.some(row => /^\s*Waiting for startup\s*·\s*esc cancel/i.test(row));
     let statusTab: TerminalSnapshot["statusTab"];
     const statusPanel = viewport.some(row => /Session status\b/.test(row)) &&
         viewport.some(row => /tabs.*esc close/i.test(row));
@@ -96,7 +98,7 @@ export class TerminalScreen {
       else composerReason = "visible_input_at_cursor";
     }
     if (/^\s*› \/status$/.test(prefix) && !suffix.trim()) composer = "status";
-    return {workspaceCreditsDialog: workspaceCreditsDialog(text, viewport.join("\n")), text, composer, composerReason, statusPanel, statusTab, footerId, statusId: this.statusId, statusRevision: this.statusRevision};
+    return {waitingForStartup, workspaceCreditsDialog: workspaceCreditsDialog(text, viewport.join("\n")), text, composer, composerReason, statusPanel, statusTab, footerId, statusId: this.statusId, statusRevision: this.statusRevision};
   }
   dispose(): void { void this.pending.then(() => this.terminal.dispose()); }
 }

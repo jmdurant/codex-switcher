@@ -198,7 +198,7 @@ export async function discoverUnixCodexProcesses(
   diagnostic?: (pid: number, outcome: string) => void,
 ): Promise<UnixCodexProcess[]> {
   if (process.platform === "win32") return [];
-  const { stdout } = await promisify(execFile)("ps", ["-ww", "-eo", "pid=,ppid=,args="], { timeout: 3000, maxBuffer: 2 * 1024 * 1024 });
+  const { stdout } = await promisify(execFile)("ps", ["-ww", "-eo", "pid=,ppid=,args="], { timeout: 8000, maxBuffer: 16 * 1024 * 1024 });
   const rows = new Map<number, { ppid: number; args: string }>();
   for (const line of stdout.split("\n")) {
     const match = line.trim().match(/^(\d+)\s+(\d+)\s+(.+)$/);
