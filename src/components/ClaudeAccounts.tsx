@@ -77,8 +77,8 @@ export function ClaudeAccounts({ confirmAccountSwitch, autoEnabled, onAutoStatus
       working.current = true;
       try {
         const outcome = await invokeBackend<ProviderSwitchOutcome>("auto_switch_claude_account");
-        if (outcome.state === "switched") refreshTray();
         await load();
+        if (outcome.state === "switched") refreshTray();
         return outcome.message;
       } finally {
         working.current = false;

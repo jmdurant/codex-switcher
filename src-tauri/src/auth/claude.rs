@@ -70,6 +70,31 @@ impl ClaudePaths {
     }
 
     pub(crate) fn lock(&self) -> Result<(fs::File, fs::File)> {
+        self.lock_with_timeout(Duration::from_secs(2))
+    }
+
+    fn lock_with_timeout(&self, timeout: Duration) -> Result<(fs::File, fs::File)> {
+        // The tray and account panel can refresh together after a switch.
+        // Retry only contention, dropping any partial lock before sleeping.
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match self.try_lock_pair() {
+                Err(error) if matches!(
+                    error.downcast_ref::<fs::TryLockError>(),
+                    Some(fs::TryLockError::WouldBlock)
+                ) => {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        anyhow::bail!("Claude account data is still busy. Wait for the current switch, refresh or warm-up to finish and retry.");
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(25)));
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn try_lock_pair(&self) -> Result<(fs::File, fs::File)> {
         // Also coordinate configurations that share the credential directory
         // through an alias, or use different metadata locations.
         let credential_lock = lock_file(&self.config.join(".account-switcher.lock"))?;
@@ -1104,6 +1129,30 @@ mod tests {
         write_json(&paths.metadata, &json!({"oauthAccount":store.accounts[0].login.account,"projects":{"keep":true},"theme":"dark"})).unwrap();
         save_store(&paths, &store).unwrap();
         (dir, paths, store)
+    }
+
+    #[test]
+    fn claude_busy_store_times_out_without_holding_credentials() {
+        let (_dir, paths, _) = fixture();
+        let _writer = lock_file(&paths.data.join("operation.lock")).unwrap();
+        let error = paths.lock_with_timeout(Duration::from_millis(30)).unwrap_err();
+        assert!(error.to_string().contains("Claude account data is still busy"));
+        assert!(lock_file(&paths.config.join(".account-switcher.lock")).is_ok());
+    }
+
+    #[test]
+    fn claude_state_waits_for_a_concurrent_refresh_or_usage_write() {
+        let (_dir, paths, _) = fixture();
+        for path in [paths.config.join(".account-switcher.lock"), paths.data.join("operation.lock")] {
+            let guard = lock_file(&path).unwrap();
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                drop(guard);
+            });
+            let view = state_at(&paths).unwrap();
+            release.join().unwrap();
+            assert_eq!(view.current_email.as_deref(), Some("a@example.com"));
+        }
     }
 
     #[cfg(target_os = "linux")]

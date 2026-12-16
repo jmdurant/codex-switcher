@@ -195,9 +195,10 @@ pub async fn switch_running_provider_account(
     let result = coordinated(provider, account_id, None)
         .await
         .map_err(|e| format!("{e:#}"));
-    match provider {
-        Provider::Claude => crate::tray::refresh_claude_usage(app),
-        Provider::Agy => crate::tray::refresh_agy_usage(app),
+    // ClaudeAccounts refreshes the tray after reloading the account panel.
+    // Starting another refresh here races that reload for the Claude locks.
+    if matches!(provider, Provider::Agy) {
+        crate::tray::refresh_agy_usage(app);
     }
     result
 }
