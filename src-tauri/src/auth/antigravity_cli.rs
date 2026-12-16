@@ -353,6 +353,22 @@ fn shell_quote(path: &Path) -> String {
 }
 
 pub(super) fn probe_identity() -> Result<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut command = Command::new(provider_executable("agy")?);
+        command.args(["login", "--status"]).stdin(Stdio::null());
+        let output = super::claude::run_command(&mut command, 10)?;
+        if output.status.success() {
+            let status = String::from_utf8_lossy(&output.stdout);
+            if let Some(email) = status.trim().strip_prefix("Signed in as ")
+                .and_then(|line| line.split_whitespace().next())
+                .and_then(|email| email_from_status(&serde_json::json!({"email":email})))
+            {
+                return Ok(email);
+            }
+        }
+    }
+    // Older versions only report the signed-in email in the status line.
     let temp = tempfile::tempdir()?;
     let identity = temp.path().join("email");
     #[cfg(not(windows))]

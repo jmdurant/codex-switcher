@@ -430,11 +430,15 @@ fn override_warning(paths: &ClaudePaths) -> Result<Option<String>> {
 
 pub fn state() -> Result<ClaudeState> {
     let paths = ClaudePaths::current()?;
+    state_at(&paths)
+}
+
+fn state_at(paths: &ClaudePaths) -> Result<ClaudeState> {
     let _guard = paths.lock()?;
-    let store = load_store(&paths)?;
-    let mut warning = override_warning(&paths)?;
-    let live = match read_login(&paths) {
-        Ok((_, login)) => Some(login),
+    let store = load_store(paths)?;
+    let mut warning = override_warning(paths)?;
+    let live = match read_login(paths) {
+        Ok((_, login)) => login.validate().ok().map(|()| login),
         Err(error) => {
             warning = Some(error.to_string());
             None
@@ -457,9 +461,9 @@ pub fn state() -> Result<ClaudeState> {
         .accounts
         .iter()
         .map(|account| ClaudeAccountInfo {
-            last_five_hour_reset: account.login.identity().and_then(|id| super::claude_usage::last_five_hour_reset(&paths, &id).ok().flatten()),
+            last_five_hour_reset: account.login.identity().and_then(|id| super::claude_usage::last_five_hour_reset(paths, &id).ok().flatten()),
             usage: super::claude_usage::read_usage_for_view(
-                &paths, account.login.identity().as_deref(),
+                paths, account.login.identity().as_deref(),
                 current_identity != account.login.identity(),
             ).ok().flatten(),
             id: account.id.clone(),
@@ -477,9 +481,7 @@ pub fn state() -> Result<ClaudeState> {
                 .and_then(Value::as_str)
                 .map(str::to_owned),
             is_selected: store.selected.as_deref() == Some(&account.id),
-            matches_login: current_identity.is_some()
-                && current_identity == account.login.identity()
-                && live.as_ref().is_some_and(|v| v.validate().is_ok()),
+            matches_login: current_identity.is_some() && current_identity == account.login.identity(),
             needs_login: needs_login(
                 live.as_ref()
                     .filter(|v| v.identity().is_some() && v.identity() == account.login.identity())
@@ -490,10 +492,10 @@ pub fn state() -> Result<ClaudeState> {
             last_used_at: account.last_used_at.clone(),
         })
         .collect();
-    let usage = super::claude_usage::read_usage(&paths, current_identity.as_deref())?;
+    let usage = super::claude_usage::read_usage(paths, current_identity.as_deref())?;
     Ok(ClaudeState {
         accounts,
-        has_subscription_login: live.as_ref().is_some_and(|login| login.validate().is_ok()),
+        has_subscription_login: live.is_some(),
         current_email: live.and_then(|v| {
             v.account
                 .get("emailAddress")
@@ -502,7 +504,7 @@ pub fn state() -> Result<ClaudeState> {
         }),
         config_directory: paths.config.display().to_string(),
         warning,
-        usage_tracking_enabled: super::claude_usage::enabled(&paths)?,
+        usage_tracking_enabled: super::claude_usage::enabled(paths)?,
         usage,
     })
 }
@@ -1316,6 +1318,17 @@ sed -i 's/"accessToken":[ ]*"b"/"accessToken":"renewed"/' .credentials.json
         let saved = load_store(&paths).unwrap();
         assert!(saved.accounts.iter().any(|a| a.login == login("a", "a")));
         assert!(read_login(&paths).unwrap().1 == login("b", "b"));
+    }
+
+    #[test]
+    fn stale_claude_metadata_does_not_hide_or_disable_saved_logins() {
+        let (_dir, paths, _) = fixture();
+        write_json(&paths.config.join(".credentials.json"), &json!({})).unwrap();
+        let state = state_at(&paths).unwrap();
+        assert!(!state.has_subscription_login);
+        assert!(state.current_email.is_none());
+        assert_eq!(state.accounts.len(), 2);
+        assert!(state.accounts.iter().all(|a| !a.matches_login && !a.needs_login));
     }
 
     #[test]

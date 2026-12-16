@@ -295,11 +295,11 @@ export function AntigravityAccounts({ confirmAccountSwitch, autoEnabled, onAutoS
     try {
       setCapturing(true);
       setError(null);
-      setNotice(signIn ? "Sign in to your other Google account in the terminal, then exit agy to save it. Follow the instructions in that terminal." : null);
+      setNotice(signIn ? "Follow the terminal instructions to sign in with Google. If agy opens a chat, exit it to save the login." : null);
       if (agyResume.pendingManual) await agyResume.cancel();
       if (signIn) {
         await invokeBackend("add_provider_account", { provider: "agy" });
-        setNotice("agy account added.");
+        setNotice("agy login saved.");
       } else {
         await invokeBackend("capture_current_antigravity_account", { name: name.trim(), agy });
         setName("");
@@ -423,7 +423,7 @@ export function AntigravityAccounts({ confirmAccountSwitch, autoEnabled, onAutoS
 
   const currentAgyAccount = currentAgyUsage?.email
     ? agyAccounts.find(account => account.email?.toLowerCase() === currentAgyUsage.email?.toLowerCase())
-    : agyAccounts.find(account => account.is_active);
+    : undefined;
   const currentIdeProfile = accounts.find(account => !account.agy_cli && account.is_active);
   const removeControl = (id: string) => (
               <button
@@ -446,12 +446,12 @@ export function AntigravityAccounts({ confirmAccountSwitch, autoEnabled, onAutoS
         <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">Antigravity / Gemini</h2>
       </div>
 
-      <div className={`mt-1 rounded-xl border bg-white px-5 py-3 shadow-sm dark:bg-gray-900 ${currentAgyUsage?.email || currentAgyAccount ? "border-emerald-400" : "border-gray-200 dark:border-gray-700"}`}>
+      <div className={`mt-1 rounded-xl border bg-white px-5 py-3 shadow-sm dark:bg-gray-900 ${currentAgyUsage?.email ? "border-emerald-400" : "border-gray-200 dark:border-gray-700"}`}>
         <div className="mb-2 flex items-start justify-between gap-3">
           <div>
             <h3 className="text-sm font-semibold text-gray-900 dark:text-gray-100">Subscription usage</h3>
             <p className="mt-1 break-all text-xs text-gray-500 dark:text-gray-400">
-              Current CLI login{currentAgyUsage?.email ? " · " + currentAgyUsage.email : currentAgyAccount ? " · Last selected " + (currentAgyAccount.email ?? currentAgyAccount.name) : ""}
+              Current CLI login{currentAgyUsage?.email && " · " + currentAgyUsage.email}
             </p>
           </div>
           <ProviderAccountSettings provider="agy" onClose={() => setDeleteCandidate(id => id === currentAgyAccount?.id ? null : id)}>

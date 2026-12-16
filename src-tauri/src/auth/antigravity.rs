@@ -160,7 +160,8 @@ pub fn capture_agy_account(name: String) -> Result<AntigravityAccountInfo> {
 pub(super) fn save_current_agy_before_add() -> Result<()> {
     let live = BASE64.encode(super::antigravity_cli::read_credential()?);
     let saved = load_store()?;
-    if !saved.accounts.iter().any(|a| a.agy_cli && a.credential_base64 == live) {
+    if !saved.accounts.iter().any(|a| a.agy_cli && a.credential_base64 == live
+        && Some(&a.id) == saved.active_agy_account_id.as_ref()) {
         capture_agy_account(String::new())?;
     }
     Ok(())
@@ -169,9 +170,10 @@ pub(super) fn save_current_agy_before_add() -> Result<()> {
 #[cfg(target_os = "linux")]
 pub(super) fn save_additional_agy_account(email: String, credential: &[u8]) -> Result<()> {
     with_store(|store| {
-        anyhow::ensure!(!store.accounts.iter().any(|a| a.agy_cli && a.email.as_ref() == Some(&email)),
-            "This agy account is already saved. Choose another Google account.");
         let active = store.active_agy_account_id.clone();
+        anyhow::ensure!(!store.accounts.iter().any(|a| a.agy_cli && a.email.as_ref() == Some(&email)
+            && Some(&a.id) == active.as_ref()),
+            "This agy account is already active. Choose another Google account.");
         upsert_agy_account(store, "", email, credential);
         store.active_agy_account_id = active;
         Ok(())

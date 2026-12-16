@@ -351,11 +351,15 @@ fn add_isolated_agy() -> Result<()> {
     install_desktop_launchers(&bin)?;
     let cli_path = super::antigravity_cli::agy_path()?;
     let path = std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(&cli_path)))?;
-    show_instruction("Sign in to the additional Google account and exit agy to save it. If the browser does not open, open the sign-in link in your browser.")?;
+    show_instruction("Sign in to the additional Google account. If the browser does not open, open the sign-in link in your browser.")?;
     let status = Command::new("dbus-run-session")
         .args(["--", "/bin/sh", "-ec", r#"
             head -c 32 /dev/urandom | base64 | gnome-keyring-daemon --unlock --components=secrets >/dev/null
-            "$4" "$1" || :
+            if "$1" login --help 2>&1 | grep -q -- '--status'; then
+                "$4" "$1" login || :
+            else
+                "$4" "$1" || :
+            fi
             exec "$2" --agy-save-isolated-login "$3"
         "#, "agy-login"])
         .arg(agy).arg(std::env::current_exe()?).arg(&result).arg(bin.join("login-terminal"))
@@ -421,11 +425,7 @@ pub fn print_isolated_agy_quota(warm: bool) -> Result<()> {
     let mut credential = Vec::new();
     std::io::stdin().take(1024 * 1024).read_to_end(&mut credential)?;
     ensure!(!credential.is_empty(), "Missing saved login");
-    let service = secret_service::blocking::SecretService::connect(secret_service::EncryptionType::Dh)?;
-    let collection = service.get_default_collection()?;
-    ensure!(collection.get_all_items()?.is_empty(), "Expected an empty private keyring");
-    collection.create_item("agy quota", std::collections::HashMap::from([("service", "gemini"), ("username", "antigravity")]),
-        &credential, false, "text/plain")?;
+    super::agy_linux::seed_private_login(&credential)?;
     let report = super::antigravity_cli::query_usage()?;
     if warm {
         if let Err(error) = super::antigravity::check_agy_warmup_quota(&report)
