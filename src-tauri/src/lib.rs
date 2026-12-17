@@ -29,6 +29,10 @@ use commands::{
 use tauri::Emitter;
 use tauri::Manager;
 
+fn app_context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let mut builder = tauri::Builder::default();
@@ -168,7 +172,7 @@ pub fn run() {
             get_app_settings,
             set_app_settings,
         ])
-        .build(tauri::generate_context!())
+        .build(app_context())
         .expect("error while building tauri application")
         .run(|_app, _event| {
             #[cfg(target_os = "macos")]
@@ -176,4 +180,24 @@ pub fn run() {
                 commands::restore_main_window(_app);
             }
         });
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn macos_keeps_auto_switch_timers_running_in_the_hidden_main_window() {
+    use tauri::utils::config::BackgroundThrottlingPolicy;
+
+    // Check the merged config. The macOS window list replaces the base list.
+    let context = app_context();
+    let main = context
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == "main")
+        .expect("main window");
+    assert_eq!(
+        main.background_throttling,
+        Some(BackgroundThrottlingPolicy::Disabled)
+    );
 }

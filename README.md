@@ -195,9 +195,14 @@ selection policy, expiring five-hour quota rules, banked resets, and examples.
 Use **Compare options** on the active Codex account card to refresh usage and banked resets
 and decide what to do next. Configure automation in **Settings → Quota & switching**;
 the main screen shows a compact status. **Auto-select the best available account** defaults
-to on and checks quota every 30 seconds while the app is open. Explicit saved
+to on and checks quota every 30 seconds while the app is running. Explicit saved
 on/off choices are preserved.
-It waits for 0% reported remaining in either limiting window before switching.
+
+On macOS 14 and later, Codex, Claude, and agy auto-switch checks continue when
+you close the main window to the menu bar or start minimized. Quitting the
+switcher stops the checks.
+
+By default, the switcher waits for 0% reported remaining in either Codex quota window.
 Any verified alternative with positive quota in every reported window is eligible. Both accounts are rechecked before switching. Auto-selection
 may close running Codex sessions and attempt to resume supported IDE sessions.
 It never redeems banked resets. A one-minute cooldown between attempts and a
@@ -209,7 +214,7 @@ diagnostic database for new rate-limit notifications every three seconds. A
 notification can bring the next verified quota check forward. The regular
 30-second check covers missed notifications and installations without these logs.
 
-**Use expiring 5-hour quota first** also defaults to on under auto-selection.
+**Use expiring 5-hour quota first** is an optional setting under auto-selection.
 Choose a lead time of 15 minutes, 30 minutes, 1 hour (default), or 2 hours.
 This may switch away from a healthy weekly-only account to use an account whose
 actual five-hour window resets soon. The earliest eligible deadline wins. Both
@@ -377,7 +382,7 @@ and captures the login when the command completes. Exit running Claude Code
 sessions before adding another login.
 
 **Auto-switch Claude accounts** defaults to on in **Settings → Quota & switching** and switches
-after a reported limit reaches 100% used. The desktop app must be open with usage
+after a reported limit reaches 100% used. The desktop app must be running with usage
 tracking enabled. The alternative needs positive quota in both windows from a
 report no older than five minutes. With companion 0.2.41 or later, the switcher captures and closes linked Claude
 terminals, activates the selected login, and opens each conversation as a copy
@@ -447,7 +452,7 @@ before marking it active. **Capture IDE** saves an editor session separately.
 When `agy usage` reports zero remaining in a quota window for either model group,
 the app verifies that a saved alternative has quota in the reported groups
 before committing the switch.
-Keep the desktop app open. Auto-switch waits for `agy` and Antigravity to exit.
+Keep the desktop app running. Auto-switch waits for `agy` and Antigravity to exit.
 With the companion extension, auto-switch captures
 eligible terminal sessions and retries after they exit.
 

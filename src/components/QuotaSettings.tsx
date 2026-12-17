@@ -60,7 +60,7 @@ export function QuotaSettings({ accounts, open, onClose, autoEnabled, autoPolicy
         <input type="checkbox" checked={autoEnabled} onChange={event => onAutoEnabledChange(event.target.checked)} />
         Auto-select the best available Codex account
       </label>
-      <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">Waits until a reported quota window reaches 0% remaining, then switches to a verified available alternative. May close running Codex sessions and attempt to resume supported IDE sessions. Banked resets stay manual. Runs while this app is open.</p>
+      <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">Checks quota every 30 seconds while the switcher is running. When a window reaches 0% remaining, it switches to a verified available account. It may close running Codex sessions and attempt to resume supported IDE sessions. Banked resets stay manual.</p>
       <fieldset disabled={!autoEnabled} className="mt-3 space-y-2 border-l-2 border-gray-200 pl-3 disabled:opacity-50 dark:border-gray-700">
         <label className="flex items-center gap-2 text-sm font-medium">
           <input type="checkbox" checked={autoPolicy.useExpiringFiveHourQuota} onChange={event => onAutoPolicyChange({ ...autoPolicy, useExpiringFiveHourQuota: event.target.checked })} />
