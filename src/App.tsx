@@ -2381,7 +2381,7 @@ function App() {
             <div className="p-5 space-y-3">
               <p className="text-sm text-gray-600 dark:text-gray-300">
                 {pendingSwitchAccountId
-                  ? "All clients using the same Codex daemon will share the new login. Only captured, saved IDE conversations will be stopped and resumed. Other sessions stay running."
+                  ? "All clients on the same Codex daemon will share the new login. The companion tries to continue interrupted sessions in their current terminals. If that is unavailable, the switcher may restart captured IDE sessions. Other sessions stay open."
                   : `This will force close ${processInfo?.count ?? 0} running Codex processes.`}
               </p>
               {pendingSwitchAccount && (

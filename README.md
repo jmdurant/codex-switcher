@@ -147,8 +147,11 @@ using an exact linked session and preserving its budget. See
 for setup and supported terminal states.
 
 The companion extension uses shell integration to capture Codex, Claude Code,
-and `agy` sessions in VS Code or Antigravity integrated terminals. After a
-switch, it launches the provider's resume command in the original working
+and `agy` sessions in VS Code or Antigravity integrated terminals. When all
+captured Codex sessions use the same verified daemon, the switcher keeps
+those terminals open and the companion can
+[continue interrupted turns in place](ide-extension/README.md#switching-codex-accounts-in-place).
+Other captures use the provider's resume command in the original working
 directory. If Antigravity must close for the credential change, the switcher
 can reopen it so the extension can restore the terminal.
 

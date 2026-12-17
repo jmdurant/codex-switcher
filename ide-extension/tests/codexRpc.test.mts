@@ -34,12 +34,13 @@ test("reads an IDE terminal's loaded conversation from the existing Unix daemon"
   const server = http.createServer();
   const sockets = new WebSocketServer({ server });
   const methods: string[] = [];
+  let status = "idle";
   sockets.on("connection", socket => socket.on("message", data => {
     const q = JSON.parse(data.toString());
     methods.push(q.method);
     if (q.method === "initialized") return;
     const result = q.method === "initialize" ? {} : { thread: {
-      id: q.params.threadId, path: path.join(root, "rollout.jsonl"), cwd: root, source: "vscode", originator: "codex-tui", threadSource: "user", parentThreadId: null,
+      id: q.params.threadId, path: path.join(root, "rollout.jsonl"), cwd: root, source: "vscode", originator: "codex-tui", threadSource: "user", parentThreadId: null, status: {type:status},
     } };
     socket.send(JSON.stringify({ method: "thread/status/changed", params: {} }));
     socket.send(JSON.stringify({ id: q.id, result }));
@@ -60,6 +61,13 @@ test("reads an IDE terminal's loaded conversation from the existing Unix daemon"
     assert.equal(await reader.isResumableSession(id, root), false);
     assert.equal(launched, false);
     assert.deepEqual(methods, ["initialize", "initialized", "thread/read", "thread/read", "thread/read", "thread/read", "thread/read", "thread/read"]);
+    assert.equal(await reader.liveDaemonSocket(id, root), await fs.realpath(socketPath));
+    status = "active";
+    assert.equal(await reader.liveDaemonSocket(id, root), await fs.realpath(socketPath));
+    status = "systemError";
+    assert.equal(await reader.liveDaemonSocket(id, root), await fs.realpath(socketPath));
+    status = "notLoaded";
+    assert.equal(await reader.liveDaemonSocket(id, root), undefined);
   } finally {
     reader.dispose();
     for (const socket of sockets.clients) socket.terminate();

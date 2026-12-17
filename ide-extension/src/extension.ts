@@ -90,12 +90,13 @@ function cancelRetries(): void {
 async function submitCodexCommand(
   terminal: vscode.Terminal, active: ActiveExecution, command: "continue" | "/goal resume",
   valid: () => boolean, eligibleTurn?: (turn: RetryTurn | null) => boolean,
+  restored?: LiveCapture,
 ): Promise<boolean> {
   const session = active.sessionId;
   const generation = retryGeneration;
   const current = () => !stopped && enabled() && generation === retryGeneration &&
     activeExecutions.get(terminal) === active && active.sessionId === session &&
-    !!active.execution && terminalExecutions.get(terminal) === active.execution &&
+    (!!active.execution || restored?.active === active) && terminalExecutions.get(terminal) === active.execution &&
     !automaticBindings.has(terminal) && (command !== "/goal resume" || continueGoals()) && valid();
   const cancel = (reason: string) => {
     output.appendLine(`Withheld Enter for ${command}: ${reason}. Inspect the terminal before continuing.`);
@@ -105,8 +106,9 @@ async function submitCodexCommand(
   terminal.sendText(command, false);
   const echo = async () => {
     const screen = await readTerminalBuffer(terminal);
+    const visibleId = screen?.footerId ?? (restored && screen?.statusId);
     if (!current() || !screen || screen.statusPanel || screen.workspaceCreditsDialog || screen.waitingForStartup ||
-        (screen.footerId && screen.footerId !== session)) return;
+        (visibleId && visibleId !== session)) return;
     return screen.composer;
   };
   for (let poll = 0; poll < 8; poll++) {
@@ -299,7 +301,21 @@ interface SwitchContinuation {
   waitingFor?: string;
   checking: boolean;
   sent: boolean;
+  live?: LiveCapture;
 }
+
+// Never serialize a terminal handle or trust a session ID from disk alone
+// for live input. A window reload deliberately invalidates this capability.
+interface LiveCapture {
+  terminal: vscode.Terminal;
+  active: ActiveExecution;
+  pid: number;
+  socket: string;
+  session: CapturedSession;
+  turn: RetryTurn | null;
+  capturedAt: number;
+}
+const liveCaptures = new Map<string, Map<string, LiveCapture>>();
 
 interface ResumeAttempt {
   copyId?: string;
@@ -899,6 +915,12 @@ async function captureRequest(request: BridgeRequest): Promise<void> {
   if (acknowledgedRequests.has(request.requestId)) return;
   retryBlockedUntil = Date.now() + 2 * 60000;
   cancelRetries();
+  if (request.tool === "codex") {
+    for (const attempt of resumeAttempts.values()) {
+      if (attempt.continuation?.live) void finishLiveCheck(attempt, "unverified");
+      else delete attempt.continuation;
+    }
+  }
 
   // A switch can arrive before periodic discovery completes. Run a fresh,
   // diagnostic pass after any in-flight pass so a zero-capture response says
@@ -910,6 +932,7 @@ async function captureRequest(request: BridgeRequest): Promise<void> {
   }
 
   const sessions: CapturedSession[] = [];
+  const live = new Map<string, LiveCapture>();
   const diagnostics: string[] = [];
   const skipped = (message: string) => { diagnostics.push(message); output.appendLine(message); };
   const reads: Promise<void>[] = [];
@@ -960,6 +983,18 @@ async function captureRequest(request: BridgeRequest): Promise<void> {
     if (activeExecutions.get(terminal) !== active || active.sessionId !== session.sessionId) continue;
     sessions.push(session);
     if (active.tool === "codex" && active.sessionId) {
+      const id = active.sessionId;
+      const pid = active.codexProcessId;
+      if (terminalPid && pid && !session.launch?.args.includes("--no-daemon")) {
+        reads.push((async () => {
+          const socket = await within(codexReader.liveDaemonSocket(id, session.cwd), 2000);
+          if (!socket) return;
+          const turn = await within(codexReader.latestTurn(id, session.cwd), 2000);
+          if (turn === undefined || activeExecutions.get(terminal) !== active ||
+              active.codexProcessId !== pid || active.sessionId !== id) return;
+          live.set(id, { terminal, active, pid, socket, turn, session, capturedAt: request.createdAtMs });
+        })());
+      }
       reads.push((async () => {
         const goal = await within(codexReader.readGoal(active.sessionId!, active.cwd), 700);
         if (activeExecutions.get(terminal) !== active || active.sessionId !== session.sessionId) return;
@@ -970,6 +1005,9 @@ async function captureRequest(request: BridgeRequest): Promise<void> {
     }
   }
   await Promise.all(reads);
+  const socket = live.values().next().value?.socket;
+  const inPlace = socket && live.size === sessions.length && [...live.values()].every(item => item.socket === socket);
+  if (inPlace) liveCaptures.set(request.requestId, live);
   const responseName = `${request.requestId}-${clientId}.json`;
   if (!await reserveResponse(bridgeRoot, responseName)) throw new Error("Response already claimed by a previous companion.");
   const response: BridgeResponse = {
@@ -980,6 +1018,7 @@ async function captureRequest(request: BridgeRequest): Promise<void> {
     ideProcessId: process.pid,
     createdAtMs: Date.now(),
     supportsClaudeCopy: true,
+    codexDaemonSocket: inPlace ? socket : undefined,
     capturedSessions: sessions.length,
     sessions,
     diagnostics,
@@ -1022,18 +1061,133 @@ async function waitUntilIdle(terminal: vscode.Terminal): Promise<void> {
   if (terminalExecutions.has(terminal)) throw new Error("Original terminal is still executing; refusing to send a shell command.");
 }
 
+function beginLiveContinuation(live: LiveCapture, outcomeBase: string, startedAt: number): void {
+  const {terminal, active, turn, session} = live;
+  clearPendingGoal(terminal);
+  clearDialogCleaner(terminal);
+  resumeAttempts.set(terminal, {
+    sessionId: session.sessionId, execution: active.execution, startedAt, outcomeBase,
+    // Capture just verified this exact terminal. A new launch still requires
+    // its own startup proof, but the existing process needs no second /status.
+    verified: true,
+    continuation: {live, previousTurn: turn?.id ?? null, runningAtLaunch: turn?.status === "inProgress", checking: false, sent: false},
+  });
+  output.appendLine("Shared login verified. Checking the original Codex terminal in place.");
+  checkSwitchContinuations();
+}
+
+function liveInterruption(live: LiveCapture, turn: RetryTurn | null): boolean {
+  if (!turn || turn.id !== live.turn?.id) return false;
+  const ended = (turn.completedAt ?? 0) * 1000;
+  if (!Number.isFinite(ended) || ended > Date.now() + 5000 || ended < live.capturedAt - 120000) return false;
+  if (turn.status === "interrupted") {
+    return live.turn.status === "inProgress" && ended >= live.capturedAt - 1000;
+  }
+  if (turn.status !== "failed") return false;
+  if (networkPermissionRevoked(turn)) return turnMode(turn, "networkGoal") === "automatic";
+  return turn.error?.codexErrorInfo === "usageLimitExceeded" ||
+    /workspace is out of credits|you.ve hit your usage limit/i.test(String(turn.error?.message ?? ""));
+}
+
+function pidState(pid: number): "alive" | "gone" | "unknown" {
+  try { process.kill(pid, 0); return "alive"; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH" ? "gone" : "unknown"; }
+}
+
+// Restored VS Code terminals may have no shell execution stream. Require the
+// original native CLI under the same shell, including immediately before input.
+async function ownsLiveTerminal(live: LiveCapture): Promise<boolean> {
+  const {terminal, session, pid, socket} = live;
+  const shell = await terminal.processId;
+  if (!shell || shell !== session.terminalProcessId) return false;
+  const processes = (await discoverUnixCodexProcesses()).filter(p => p.ancestors.includes(shell));
+  if (processes.length !== 1 || processes[0].processId !== pid ||
+      (processes[0].sessionId && processes[0].sessionId !== session.sessionId)) return false;
+  return await codexReader.liveDaemonSocket(session.sessionId!, session.cwd) === socket;
+}
+
+async function restoreExitedTerminal(live: LiveCapture, attempt: ResumeAttempt): Promise<void> {
+  const {terminal, session, pid} = live;
+  const valid = () => enabled() && !stopped && resumeAttempts.get(terminal) === attempt &&
+    !!attempt.continuation && !attempt.continuation.sent && Date.now() - attempt.startedAt < 60000 &&
+    vscode.window.terminals.includes(terminal) && !terminalExecutions.has(terminal) &&
+    !activeExecutions.has(terminal) && pidState(pid) === "gone";
+  if (!valid() || await terminal.processId !== session.terminalProcessId) return;
+  const turn = await codexReader.latestTurn(session.sessionId!, session.cwd);
+  if (!valid() || turn?.status === "inProgress") return;
+  const processes = await discoverUnixCodexProcesses();
+  if (!valid() || processes.some(p => p.ancestors.includes(session.terminalProcessId!) ||
+      p.sessionId === session.sessionId)) return;
+  const retry = liveInterruption(live, turn);
+  if (!valid()) return;
+  resumeAttempts.delete(terminal);
+  if ((turn?.id ?? null) !== (live.turn?.id ?? null)) {
+    await finishLiveCheck(attempt, "unverified");
+    return;
+  }
+  output.appendLine("The original Codex process exited before input. Restoring its saved session once.");
+  try { await resumeSession(retry ? session : { ...session, goal: undefined }, attempt.outcomeBase, undefined, retry); }
+  catch (error) { await recordResumeOutcome(attempt.outcomeBase, "failed"); throw error; }
+}
+
+const liveOutcomeMessages = {
+  still_running: "The original Codex turn is still running. No continuation needed.",
+  recovered: "Confirmed a new Codex turn in the original terminal.",
+  startup_verified: "Verified the original Codex session. No continuation needed.",
+  failed: "The interrupted Codex turn did not recover. Inspect the terminal.",
+  unverified: "Could not verify Codex recovery. Inspect the original terminal.",
+};
+type LiveOutcome = keyof typeof liveOutcomeMessages;
+
+async function finishLiveCheck(attempt: ResumeAttempt, state: LiveOutcome): Promise<void> {
+  if (!attempt.continuation?.live) return;
+  delete attempt.continuation;
+  output.appendLine(liveOutcomeMessages[state]);
+  await recordResumeOutcome(attempt.outcomeBase, state);
+}
+
+// The input deadline is final. Only read the terminal and daemon here, even
+// if the turn became eligible for a retry just as the timer expired.
+async function liveOutcomeAtDeadline(
+  live: LiveCapture, sent: boolean, matches: () => boolean,
+): Promise<LiveOutcome> {
+  if (!matches()) return "unverified";
+  const {terminal, session} = live;
+  const result = await within(Promise.all([
+    ownsLiveTerminal(live), codexReader.latestTurn(session.sessionId!, session.cwd), readTerminalBuffer(terminal),
+  ]), 4000);
+  if (!result || !matches()) return "unverified";
+  const [owned, turn, screen] = result;
+  const visibleId = screen?.footerId ?? screen?.statusId;
+  if (!owned || (visibleId && visibleId !== session.sessionId) || !turn) return "unverified";
+  if (turn.id !== live.turn?.id) return sent ? "recovered" : "startup_verified";
+  if (turn.status === "inProgress" && live.turn.status === "inProgress" && !sent) return "still_running";
+  if (turn.status === "completed" && !sent) return "startup_verified";
+  return liveInterruption(live, turn) ? "failed" : "unverified";
+}
+
 function checkSwitchContinuations(): void {
   for (const [terminal, attempt] of resumeAttempts) {
     const pending = attempt.continuation;
     if (!pending || pending.checking) continue;
+    const live = pending.live;
     const id = attempt.sessionId;
     const active = activeExecutions.get(terminal);
-    const current = () => resumeAttempts.get(terminal) === attempt && enabled() && !stopped &&
-      Date.now() - attempt.startedAt < 60000 && activeExecutions.get(terminal) === active &&
-      attempt.continuation === pending && active?.sessionId === id && active?.execution === attempt.execution;
-    if (!enabled() || stopped || Date.now() - attempt.startedAt >= 60000) {
-      delete attempt.continuation;
-      output.appendLine("Switch continuation ended without a confirmed new turn.");
+    const matches = () => resumeAttempts.get(terminal) === attempt && enabled() && !stopped &&
+      activeExecutions.get(terminal) === active &&
+      attempt.continuation === pending && active?.sessionId === id && active?.execution === attempt.execution &&
+      (!live || (live.active === active && active.codexProcessId === live.pid && pidState(live.pid) === "alive" &&
+        vscode.window.terminals.includes(terminal) && terminalExecutions.get(terminal) === active.execution));
+    const beforeDeadline = () => Date.now() - attempt.startedAt < 60000;
+    const current = () => beforeDeadline() && matches();
+    if (!enabled() || stopped || !beforeDeadline()) {
+      if (live) {
+        pending.checking = true;
+        void liveOutcomeAtDeadline(live, pending.sent, matches).then(state => finishLiveCheck(attempt, state));
+      } else {
+        delete attempt.continuation;
+        output.appendLine("Switch continuation ended without a confirmed new turn.");
+      }
       continue;
     }
     const waiting = (reason: string) => {
@@ -1041,7 +1195,14 @@ function checkSwitchContinuations(): void {
       pending.waitingFor = reason;
       output.appendLine(`Switch continuation waiting for ${reason}.`);
     };
-    if (!id || !active?.execution || !current()) { waiting("the matching terminal execution"); continue; }
+    if (live && !pending.sent && !active && pidState(live.pid) === "gone") {
+      pending.checking = true;
+      void restoreExitedTerminal(live, attempt)
+        .catch(() => output.appendLine("Could not verify the exited Codex session for recovery."))
+        .finally(() => { pending.checking = false; });
+      continue;
+    }
+    if (!id || !active || (!active.execution && !live) || !current()) { waiting("the matching terminal execution"); continue; }
     if (automaticBindings.has(terminal)) { waiting("the /status check to finish"); continue; }
     if (!attempt.verified) { waiting("session verification"); continue; }
     // The daemon can still be finishing the original turn when the TUI
@@ -1049,6 +1210,7 @@ function checkSwitchContinuations(): void {
     // during this handoff can change an active launch into a continuation.
     const eligible = (turn: RetryTurn | null) => {
       if ((turn?.id ?? null) !== pending.previousTurn || turn?.status === "inProgress") return false;
+      if (live) return liveInterruption(live, turn);
       if (!pending.runningAtLaunch) return true;
       const completed = (turn?.completedAt ?? 0) * 1000;
       return networkPermissionRevoked(turn) && turnMode(turn, "networkGoal") === "automatic" &&
@@ -1067,8 +1229,9 @@ function checkSwitchContinuations(): void {
         waiting(`an empty composer (${screen?.composerReason ?? "no live prompt"})`);
         return false;
       }
-      if (screen.footerId && screen.footerId !== id) {
-        waiting("the matching session footer");
+      const visibleId = screen.footerId ?? (live && screen.statusId);
+      if (visibleId && visibleId !== id) {
+        waiting("the matching session ID");
         return false;
       }
       return true;
@@ -1077,11 +1240,18 @@ function checkSwitchContinuations(): void {
     void (async () => {
       const turn = await codexReader.latestTurn(id, active.cwd);
       if (!current()) return;
+      if (live && pending.sent && (!turn || turn.id === pending.previousTurn)) return;
       if (pending.runningAtLaunch && turn?.id === pending.previousTurn && turn.status === "inProgress") {
         waiting("the original Codex turn to finish");
         return;
       }
       if (!eligible(turn)) {
+        if (live) {
+          if (turn === null && pending.previousTurn) { waiting("the original turn history"); return; }
+          if (!await ownsLiveTerminal(live) || !current()) return;
+          await finishLiveCheck(attempt, pending.sent ? "recovered" : "startup_verified");
+          return;
+        }
         clearPendingGoal(terminal);
         delete attempt.continuation;
         output.appendLine(turn?.id === pending.previousTurn && pending.runningAtLaunch
@@ -1092,28 +1262,33 @@ function checkSwitchContinuations(): void {
       if (pending.sent) return;
       const screen = await readTerminalBuffer(terminal);
       if (!current() || !ready(screen)) return;
+      if (live && (!await ownsLiveTerminal(live) || !current())) { waiting("the original Codex process and daemon"); return; }
       const [goal, latest] = await Promise.all([
         within(codexReader.readGoal(id, active.cwd), 1500), codexReader.latestTurn(id, active.cwd),
       ]);
       const finalScreen = await readTerminalBuffer(terminal);
       if (!current() || !eligible(latest) || !ready(finalScreen)) return;
       const captured = pendingGoals.get(terminal);
-      const resumeGoal = captured && continueGoals() && goal &&
-        canContinueGoal(captured.goal, goal, captured.allowBlockedNetworkGoal || pending.runningAtLaunch);
-      if (pending.runningAtLaunch && goal && goal.status !== "complete" && !resumeGoal) {
-        delete attempt.continuation;
-        output.appendLine("Skipped late network recovery because the current goal was not eligible.");
+      const goalCapture = live ? live.session.goal : captured?.goal;
+      const allowBlocked = live ? networkPermissionRevoked(latest) : captured?.allowBlockedNetworkGoal || pending.runningAtLaunch;
+      const resumeGoal = goalCapture && continueGoals() && goal && canContinueGoal(goalCapture, goal, allowBlocked);
+      if (live && goal === undefined) { waiting("current goal state"); return; }
+      if (!resumeGoal && ((live && goalCapture) || ((pending.runningAtLaunch || live) && goal && goal.status !== "complete"))) {
+        if (live) await finishLiveCheck(attempt, "unverified");
+        else delete attempt.continuation;
+        output.appendLine("Skipped switch recovery because the current goal was not eligible.");
         return;
       }
       const command = resumeGoal ? "/goal resume" : "continue";
       clearPendingGoal(terminal);
       pending.sent = true;
       attempt.continuedTurn = pending.previousTurn ?? undefined;
-      if (!await submitCodexCommand(terminal, active, command, current, eligible)) {
-        delete attempt.continuation;
+      if (!await submitCodexCommand(terminal, active, command, current, eligible, live)) {
+        if (live) await finishLiveCheck(attempt, "unverified");
+        else delete attempt.continuation;
         return;
       }
-      output.appendLine(`Sent ${command} and Enter in the resumed Codex terminal. Awaiting a new turn.`);
+      output.appendLine(`Sent ${command} and Enter in the ${live ? "original" : "resumed"} Codex terminal. Awaiting a new turn.`);
     })().catch(error => output.appendLine(`Switch continuation check failed: ${String(error)}`))
       .finally(() => { pending.checking = false; });
   }
@@ -1201,17 +1376,21 @@ async function resumeResponse(
   const responseKey = path.basename(responseFile);
   if (resumedResponses.has(responseKey) || response.sessions.length === 0) return;
   if (response.ideKind !== ideKind || !compatibleWorkspace(response)) return;
+  if (request.phase === "inPlace" && response.clientId !== clientId) return;
   if (response.clientId !== clientId && !await originalClientIsStale(response)) return;
   cancelRetries();
   retryBlockedUntil = Date.now() + 2 * 60000;
 
   if (request.phase === "cancelled") {
+    liveCaptures.delete(request.requestId);
     resumedResponses.set(responseKey, request.createdAtMs);
     output.appendLine(`Discarded cancelled resume request ${request.requestId}.`);
     return;
   }
 
   if (!await reserveResponse(bridgeRoot, responseKey)) return;
+  const live = liveCaptures.get(request.requestId);
+  liveCaptures.delete(request.requestId);
   for (const [index, session] of response.sessions.entries()) {
     const outcomeBase = `${request.requestId}-${crypto.createHash("sha256").update(responseKey).digest("hex").slice(0,16)}-${index}`;
     if (!await claimSession(bridgeRoot, outcomeBase)) {
@@ -1219,6 +1398,19 @@ async function resumeResponse(
       continue;
     }
     try {
+      if (request.phase === "inPlace") {
+        const capture = session.sessionId && live?.get(session.sessionId);
+        if (!capture || capture.socket !== response.codexDaemonSocket ||
+            capture.session.terminalProcessId !== session.terminalProcessId ||
+            !request.completedAtMs || !Number.isFinite(request.completedAtMs) || request.completedAtMs > Date.now() + 5000 ||
+            request.completedAtMs < capture.capturedAt || Date.now() - request.completedAtMs > 60000) {
+          output.appendLine("Live capture expired or changed. Inspect the original terminal.");
+          await recordResumeOutcome(outcomeBase, "unverified");
+          continue;
+        }
+        beginLiveContinuation(capture, outcomeBase, request.completedAtMs);
+        continue;
+      }
       const copy = session.tool === "claude" && request.claudeQuotaHandoff === true
         ? { id: crypto.randomUUID(), run: request.continueProviderAfterSwitch === true || request.continueClaudeSession === session.sessionId } : undefined;
       const continueAfterSwitch = (request.tool === "codex" && request.continueCodexAfterSwitch === true)
@@ -1241,6 +1433,7 @@ async function pollBridge(): Promise<void> {
   polling = true;
   try {
     const cutoff = Date.now() - REQUEST_MAX_AGE_MS;
+    for (const id of liveCaptures.keys()) if ((acknowledgedRequests.get(id) ?? 0) < cutoff) liveCaptures.delete(id);
     for (const seen of [acknowledgedRequests, resumedResponses]) {
       for (const [id, created] of seen) if (created < cutoff) seen.delete(id);
     }
@@ -1391,7 +1584,7 @@ export function activate(context: vscode.ExtensionContext): void {
       const update = updateResumes.get(event.terminal);
       if (update?.execution === event.execution) updateResumes.delete(event.terminal);
       const attempt = resumeAttempts.get(event.terminal);
-      if (attempt?.execution === event.execution) {
+      if (attempt?.execution === event.execution && !attempt.continuation?.live) {
         resumeAttempts.delete(event.terminal);
         output.appendLine(`Resumed terminal command exited with code ${event.exitCode ?? "unknown"} after ${Math.round((Date.now() - attempt.startedAt) / 1000)} seconds.`);
         if (event.exitCode !== 0 && Date.now() - attempt.startedAt < 15000) {
@@ -1418,6 +1611,8 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.window.onDidCloseTerminal((terminal) => {
       automaticBindingAfter.delete(terminal);
       creditsDismissed.delete(terminal);
+      const attempt = resumeAttempts.get(terminal);
+      if (attempt?.continuation?.live) void finishLiveCheck(attempt, "unverified");
       resumeAttempts.delete(terminal);
       retryPending.delete(terminal);
       networkResumePending.delete(terminal);
@@ -1456,6 +1651,7 @@ export async function deactivate(): Promise<void> {
   if (retryTimer) clearInterval(retryTimer);
   cleanupLaunches.clear();
   resumeAttempts.clear();
+  liveCaptures.clear();
   for (const terminal of dialogCleaners.keys()) clearDialogCleaner(terminal);
   if (discoveryTimer) clearInterval(discoveryTimer);
   await discovering;

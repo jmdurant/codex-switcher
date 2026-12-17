@@ -10,6 +10,7 @@ import type {
 } from "../types";
 import { invokeBackend, type FileSource } from "../lib/platform";
 import { readUsageRefreshIntervalMs } from "../lib/autoWarmup";
+import { RESUME_POLL_LIMIT, RESUME_POLL_MS, resumeStatusText, type ResumeStatus } from "../lib/resumeStatus";
 
 export function useAccounts(usageRefreshIntervalMs?: number) {
   const [lastSwitch, setLastSwitch] = useState<import("../lib/platform").SwitchResumeResult | null>(null);
@@ -19,31 +20,24 @@ export function useAccounts(usageRefreshIntervalMs?: number) {
     const activated = lastSwitch.activation_verified ? "Account verified in the Codex daemon." : "Credentials saved for the next Codex launch.";
     setSwitchStatus(lastSwitch.warning ?? activated);
     if (!lastSwitch.resume_request_id || lastSwitch.resume_requested_sessions === 0) return;
+    const expected = lastSwitch.resume_requested_sessions;
+    let status: ResumeStatus = {};
     let cancelled = false, polls = 0, pending = false;
     const timer = window.setInterval(async () => {
       if (pending) return;
       pending = true;
       try {
-        const status = await invokeBackend<{resume_verified: boolean; resume_failed_sessions: number}>("get_switch_resume_status", {
-          requestId: lastSwitch.resume_request_id, expected: lastSwitch.resume_requested_sessions,
+        status = await invokeBackend<ResumeStatus>("get_switch_resume_status", {
+          requestId: lastSwitch.resume_request_id, expected,
         });
-        if (cancelled) return;
-        if (status.resume_failed_sessions > 0) {
-          setSwitchStatus(`${activated} ${status.resume_failed_sessions} session(s) failed to resume. Open the companion extension output for details.`);
-          window.clearInterval(timer);
-        } else if (status.resume_verified) {
-          setSwitchStatus(`${activated} All captured sessions have verified startup.`);
-          window.clearInterval(timer);
-        }
-      } catch { /* Keep the unverified state; a failed read is never success. */ }
-      finally {
-        pending = false;
-        if (++polls >= 30) {
-          window.clearInterval(timer);
-          if (!cancelled) setSwitchStatus(previous => previous?.includes("verified startup") || previous?.includes("failed to resume") ? previous : `${activated} Session startup is still unverified. Check the Codex terminals before continuing.`);
-        }
+      } catch { /* Keep the last successful read, including partial results. */ }
+      pending = false;
+      if (cancelled) return;
+      if (++polls >= RESUME_POLL_LIMIT || status.resume_pending_sessions === 0 || status.resume_verified) {
+        window.clearInterval(timer);
+        setSwitchStatus(`${activated} ${resumeStatusText(status, expected)}`);
       }
-    }, 2000);
+    }, RESUME_POLL_MS);
     return () => { cancelled = true; window.clearInterval(timer); };
   }, [lastSwitch]);
   const [accounts, setAccounts] = useState<AccountWithUsage[]>([]);

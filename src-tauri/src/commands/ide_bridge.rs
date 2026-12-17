@@ -1,6 +1,6 @@
 //! File-based coordination with the optional VS Code/Antigravity companion extension.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
@@ -56,6 +56,9 @@ pub struct IdeBridgeClient {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct IdeBridgeResponse {
+    // Only a companion that holds the original live terminal can opt in.
+    #[serde(default)]
+    codex_daemon_socket: Option<PathBuf>,
     #[serde(default)]
     supports_claude_copy: bool,
     #[serde(default)]
@@ -71,6 +74,8 @@ struct IdeBridgeResponse {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IdeResumePreparation {
+    #[serde(skip)]
+    pub(super) codex_in_place: bool,
     pub diagnostics: Vec<String>,
     pub request_id: Option<String>,
     pub captured_sessions: usize,
@@ -131,25 +136,49 @@ pub(super) fn retain_stopped_sessions(request_id: &str, stopped: &[u32]) -> Resu
 
 pub(crate) fn resume_outcome(request_id: &str, expected: usize) -> Result<serde_json::Value> {
     Uuid::parse_str(request_id)?;
-    let root = bridge_dir()?.join("outcomes");
-    let mut verified = HashSet::new();
-    let mut failed = HashSet::new();
+    Ok(read_outcomes(&bridge_dir()?.join("outcomes"), request_id, expected))
+}
+
+// A session can have multiple immutable records (e.g. startup followed by
+// an early exit). Count it once and prefer a failure regardless of read order.
+#[derive(Clone, Copy, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[serde(rename_all = "snake_case")]
+enum Outcome { StartupVerified, StillRunning, Recovered, Unverified, Failed }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OutcomeRecord {
+    version: u8,
+    session_key: String,
+    state: Outcome,
+}
+
+fn read_outcomes(root: &Path, request_id: &str, expected: usize) -> serde_json::Value {
+    let prefix = format!("{request_id}-");
+    let mut sessions = HashMap::new();
     if let Ok(entries) = fs::read_dir(root) {
         for entry in entries.filter_map(Result::ok) {
-            if !entry.file_name().to_string_lossy().starts_with(&format!("{request_id}-")) { continue; }
-            let Some(value) = read_json::<serde_json::Value>(&entry.path()) else { continue; };
-            if value["version"] != PROTOCOL_VERSION { continue; }
-            let Some(key) = value["sessionKey"].as_str().filter(|k|k.starts_with(&format!("{request_id}-"))) else { continue; };
-            match value["state"].as_str() {
-                Some("startup_verified") => { verified.insert(key.to_string()); },
-                Some("failed") => { failed.insert(key.to_string()); },
-                _ => {},
-            }
+            if !entry.file_name().to_string_lossy().starts_with(&prefix) { continue; }
+            let Some(record) = read_json::<OutcomeRecord>(&entry.path()) else { continue; };
+            if record.version != PROTOCOL_VERSION || !record.session_key.starts_with(&prefix) { continue; }
+            sessions.entry(record.session_key)
+                .and_modify(|state: &mut Outcome| *state = (*state).max(record.state))
+                .or_insert(record.state);
         }
     }
-    let count = verified.difference(&failed).count();
-    Ok(serde_json::json!({"resume_verified": expected > 0 && count >= expected && failed.is_empty(),
-        "resume_verified_sessions":count,"resume_failed_sessions":failed.len()}))
+    let count = |state| sessions.values().filter(|&&value| value == state).count();
+    let running = count(Outcome::StillRunning);
+    let recovered = count(Outcome::Recovered);
+    let verified = count(Outcome::StartupVerified) + running + recovered;
+    serde_json::json!({
+        "resume_verified": expected > 0 && verified == expected && sessions.len() == expected,
+        "resume_verified_sessions": verified,
+        "resume_still_running_sessions": running,
+        "resume_recovered_sessions": recovered,
+        "resume_failed_sessions": count(Outcome::Failed),
+        "resume_unverified_sessions": count(Outcome::Unverified),
+        "resume_pending_sessions": expected.saturating_sub(sessions.len()),
+    })
 }
 
 #[tauri::command]
@@ -245,6 +274,19 @@ fn request_responses(
         .collect()
 }
 
+// A request has one phase for all clients. Never send an in-place handoff
+// to a legacy companion, or to a terminal observing a different daemon.
+fn can_continue_in_place(responses: &[IdeBridgeResponse], socket: &Path) -> bool {
+    let mut captured = false;
+    for response in responses.iter().filter(|r| r.captured_sessions > 0) {
+        if response.codex_daemon_socket.as_deref() != Some(socket) {
+            return false;
+        }
+        captured = true;
+    }
+    captured
+}
+
 fn cleanup_old_files(root: &Path) {
     for directory in ["clients", "requests", "responses", "claims"] {
         let Ok(entries) = fs::read_dir(root.join(directory)) else {
@@ -275,6 +317,7 @@ pub async fn prepare_ide_resume(tool: String) -> Result<IdeResumePreparation, St
     let clients = live_clients(&root, &tool, now_ms());
     if clients.is_empty() {
         return Ok(IdeResumePreparation {
+            codex_in_place: false,
             diagnostics: Vec::new(),
             request_id: None,
             captured_sessions: 0,
@@ -318,10 +361,16 @@ pub async fn prepare_ide_resume(tool: String) -> Result<IdeResumePreparation, St
     };
 
     let mut diagnostics: Vec<_> = responses.iter().flat_map(|response| response.diagnostics.iter().cloned()).collect();
-    if !expected_clients.iter().all(|id| responses.iter().any(|r| &r.client_id == id)) {
+    let complete = expected_clients.iter().all(|id| responses.iter().any(|r| &r.client_id == id));
+    if !complete {
         diagnostics.push("An IDE did not finish capturing its sessions.".into());
     }
+    let codex_in_place = request.tool == "codex" && complete
+        && crate::auth::get_codex_home().ok()
+            .and_then(|home| home.join("app-server-control/app-server-control.sock").canonicalize().ok())
+            .is_some_and(|socket| can_continue_in_place(&responses, &socket));
     Ok(IdeResumePreparation {
+        codex_in_place,
         diagnostics,
         request_id: Some(request_id),
         captured_sessions: responses
@@ -353,11 +402,26 @@ pub(crate) async fn complete_ide_resume_internal(
     finish_ide_resume(request_id, resume, reopen_antigravity, SwitchHandoff::None).await
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum SwitchHandoff {
     None,
     Codex,
+    CodexInPlace,
     Agy,
     Claude { reporter: Option<Uuid> },
+}
+
+impl SwitchHandoff {
+    pub(super) fn codex(in_place: bool, activation: Option<bool>, stopped: bool) -> (bool, Self) {
+        match (in_place, activation) {
+            // Only an acknowledged live login authorizes input without relaunch.
+            (true, Some(true)) => (true, Self::CodexInPlace),
+            // Standalone CLIs pick up saved credentials when they restart.
+            (false, Some(_)) => (true, Self::Codex),
+            // On rollback restore only sessions we actually interrupted.
+            _ => (stopped, Self::None),
+        }
+    }
 }
 
 pub(super) async fn finish_ide_resume(
@@ -380,8 +444,12 @@ pub(super) async fn finish_ide_resume(
     }
 
     let responses = request_responses(&root, &request_id, &HashSet::new());
-    request.phase = if resume { "ready" } else { "cancelled" }.to_string();
-    request.continue_codex_after_switch = resume && request.tool == "codex" && matches!(handoff, SwitchHandoff::Codex);
+    // Earlier extensions ignore this phase, so even a stale host cannot
+    // mistake a live terminal for permission to launch a second writer.
+    request.phase = if !resume { "cancelled" } else if request.tool == "codex" &&
+        matches!(handoff, SwitchHandoff::CodexInPlace) { "inPlace" } else { "ready" }.to_string();
+    request.continue_codex_after_switch = resume && request.tool == "codex" &&
+        matches!(handoff, SwitchHandoff::Codex | SwitchHandoff::CodexInPlace);
     request.claude_quota_handoff = resume && request.tool == "claude" && matches!(handoff, SwitchHandoff::Claude { .. });
     request.continue_provider_after_switch = request.claude_quota_handoff
         || (resume && request.tool == "agy" && matches!(handoff, SwitchHandoff::Agy));
@@ -405,8 +473,7 @@ fn resume_completion(
     if !resume {
         return IdeResumeCompletion { resumed_sessions: 0, reopened_antigravity: false };
     }
-    // An agy profile switch may close the editor. Codex stops only its CLI,
-    // so the existing extension host can consume the ready request itself.
+    // An agy profile switch may close the editor. Codex keeps the editor open.
     let reopened_antigravity = tool == "agy" && reopen_antigravity
         && responses.iter().any(|r| r.captured_sessions > 0 && r.ide_kind == "antigravity")
         && open_ide();
@@ -482,6 +549,44 @@ mod tests {
     }
 
     #[test]
+    fn counts_running_and_recovered_separately_from_ordinary_verified_sessions() {
+        let root = temp_bridge_dir();
+        for (key, state) in [("a", "still_running"), ("b", "recovered"), ("c", "startup_verified")] {
+            write_json(&root.join(format!("switch-{key}.json")), &serde_json::json!({
+                "version": PROTOCOL_VERSION, "sessionKey": format!("switch-{key}"), "state": state
+            })).unwrap();
+        }
+        let value = super::read_outcomes(&root, "switch", 3);
+        assert_eq!(value["resume_verified"], true);
+        assert_eq!(value["resume_verified_sessions"], 3);
+        assert_eq!(value["resume_still_running_sessions"], 1);
+        assert_eq!(value["resume_recovered_sessions"], 1);
+        assert_eq!(value["resume_failed_sessions"], 0);
+        assert_eq!(value["resume_pending_sessions"], 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_and_unverified_outcomes_are_not_failures_and_dispatch_is_not_verification() {
+        let root = temp_bridge_dir();
+        for (i, (key, state)) in [
+            ("a", "startup_verified"), ("a", "failed"), ("b", "unverified"),
+            ("c", "dispatched"), ("d", "still_running"), ("d", "still_running"),
+        ].into_iter().enumerate() {
+            write_json(&root.join(format!("switch-{i}.json")), &serde_json::json!({
+                "version": PROTOCOL_VERSION, "sessionKey": format!("switch-{key}"), "state": state
+            })).unwrap();
+        }
+        let value = super::read_outcomes(&root, "switch", 4);
+        assert_eq!(value["resume_verified"], false);
+        assert_eq!(value["resume_verified_sessions"], 1);
+        assert_eq!(value["resume_unverified_sessions"], 1);
+        assert_eq!(value["resume_failed_sessions"], 1);
+        assert_eq!(value["resume_pending_sessions"], 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn only_supported_resume_tools_are_accepted() {
         assert!(validate_tool("codex").is_ok());
         assert!(validate_tool("agy").is_ok());
@@ -537,6 +642,34 @@ mod tests {
     }
 
     #[test]
+    fn live_input_requires_verified_activation_and_rollback_never_continues() {
+        use super::SwitchHandoff as H;
+        assert_eq!(H::codex(true, Some(true), false), (true, H::CodexInPlace));
+        assert_eq!(H::codex(true, Some(false), false), (false, H::None));
+        assert_eq!(H::codex(true, None, false), (false, H::None));
+        assert_eq!(H::codex(false, Some(false), true), (true, H::Codex));
+        assert_eq!(H::codex(false, Some(true), true), (true, H::Codex));
+        assert_eq!(H::codex(false, None, true), (true, H::None));
+        assert_eq!(H::codex(false, None, false), (false, H::None));
+    }
+
+    #[test]
+    fn live_recovery_requires_matching_daemon_proof_for_every_captured_client() {
+        let response = |count: usize, socket: Option<&str>| {
+            serde_json::from_value::<IdeBridgeResponse>(serde_json::json!({
+                "version": PROTOCOL_VERSION, "requestId": "request", "clientId": "client",
+                "ideKind": "vscode", "capturedSessions": count, "codexDaemonSocket": socket
+            })).unwrap()
+        };
+        let socket = std::path::Path::new("/local/daemon.sock");
+        let live = || response(1, socket.to_str());
+        assert!(super::can_continue_in_place(&[live(), live(), response(0, None)], socket));
+        assert!(!super::can_continue_in_place(&[live(), response(1, None)], socket));
+        assert!(!super::can_continue_in_place(&[response(1, Some("/other/daemon.sock"))], socket));
+        assert!(!super::can_continue_in_place(&[response(0, None)], socket));
+    }
+
+    #[test]
     fn codex_close_and_switch_delivers_resume_without_launching_the_editor() {
         let captured: IdeBridgeResponse = serde_json::from_value(serde_json::json!({
             "version": PROTOCOL_VERSION, "requestId": "request", "clientId": "client",
@@ -554,6 +687,7 @@ mod tests {
         let root = temp_bridge_dir();
         let responses_dir = root.join("responses");
         let response = IdeBridgeResponse {
+            codex_daemon_socket: None,
             supports_claude_copy: true,
             diagnostics: Vec::new(),
             version: PROTOCOL_VERSION,

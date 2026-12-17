@@ -97,11 +97,12 @@ a stale paused-goal footer until its session refreshes.
 
 Companion extension for AI Account Switcher. It observes Codex, Claude Code, and `agy`
 commands through VS Code-compatible terminal shell integration. When the
-switcher changes profiles, the extension captures active terminal sessions and
-opens each captured conversation in a fresh terminal. The original shell stays open.
+switcher changes profiles, the extension captures active terminal sessions.
+Supported Codex sessions stay in their original terminals. Other captured
+conversations reopen in fresh terminals.
 
 The bridge is local-only and exchanges fixed tool identifiers, workspace paths,
-and optional exact session IDs and goal fingerprints through
+and optional exact session IDs, daemon socket paths and goal fingerprints through
 `~/.codex-switcher/ide-bridge`. It never copies OAuth tokens or goal objectives,
 and never accepts arbitrary commands from the switcher.
 
@@ -114,6 +115,35 @@ Build a local VSIX from the repository root with
 build before packaging. macOS/Linux use `zip`; Windows uses PowerShell.
 Install the result with
 `code --install-extension ide-extension/ai-account-switcher-resume.vsix --force`.
+
+## Switching Codex accounts in place
+
+Version 0.2.54 and a matching desktop build can keep Codex running on macOS
+and Linux. Reload each editor window after updating the companion. All
+participating editors must answer the capture request, and every captured
+Codex terminal must use the switcher's shared daemon. Mixed versions,
+standalone sessions (`--no-daemon`) and unavailable daemon checks fall back
+to the previous stop and resume flow for captured sessions.
+
+The companion verifies the session using the live footer or `/status`.
+After the desktop verifies the new login, the companion watches the same
+turn for up to 60 seconds without a second startup check. It sends one
+`continue` for a recent quota failure, a matching network permission error
+with automatic recovery enabled, or a running turn interrupted during the
+switch. Eligible goals use `/goal resume`. A turn that finishes normally,
+a new turn or a draft in the prompt prevents automatic submission.
+
+If the original process exits before input, the companion can reopen the
+saved session once after checking that the shell is idle and the turn has
+not changed. If it cannot verify the target or confirm delivery, it leaves
+the terminal alone. Check **Output → AI Account Switcher Resume** for details.
+
+With version 0.2.55, a final read-only check at 60 seconds distinguishes a
+turn that is **still running** from a failed recovery. **Recovered** means
+the companion observed a new turn after submitting the continuation.
+**Failed** means the interruption persisted or the restore attempt failed.
+**Unverified** means there was insufficient evidence to confirm recovery.
+The final check sends no input and never restarts a terminal.
 
 ## Continue interrupted Codex goals
 

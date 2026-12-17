@@ -67,7 +67,7 @@ export interface BridgeRequest {
   version: number;
   requestId: string;
   tool: ResumeTool;
-  phase: "prepare" | "ready" | "cancelled";
+  phase: "prepare" | "ready" | "inPlace" | "cancelled";
   createdAtMs: number;
   continueCodexAfterSwitch?: boolean;
   continueProviderAfterSwitch?: boolean;
@@ -97,6 +97,7 @@ export interface BridgeResponse {
   ideProcessId: number;
   createdAtMs: number;
   supportsClaudeCopy?: boolean;
+  codexDaemonSocket?: string;
   capturedSessions: number;
   sessions: CapturedSession[];
   diagnostics?: string[];
@@ -124,7 +125,8 @@ export async function processBridgeRequests(
   for (const fileName of requestFiles.filter((name) => name.endsWith(".json"))) {
     const requestFile = path.join(requestsDir, fileName);
     const request = await readJson<BridgeRequest>(requestFile);
-    if (!request || request.version !== PROTOCOL_VERSION || !SESSION_ID.test(request.requestId) || !RESUME_TOOLS.includes(request.tool) || !["prepare", "ready", "cancelled"].includes(request.phase)) continue;
+    if (!request || request.version !== PROTOCOL_VERSION || !SESSION_ID.test(request.requestId) || !RESUME_TOOLS.includes(request.tool) || !["prepare", "ready", "inPlace", "cancelled"].includes(request.phase)) continue;
+    if (request.phase === "inPlace" && (request.tool !== "codex" || request.continueCodexAfterSwitch !== true)) continue;
     if (!Number.isFinite(request.createdAtMs) || request.createdAtMs > Date.now() + 5000 || Date.now() - request.createdAtMs > REQUEST_MAX_AGE_MS) continue;
 
     if (request.phase === "prepare") {

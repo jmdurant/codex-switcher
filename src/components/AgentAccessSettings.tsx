@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { invokeBackend, isTauriRuntime } from "../lib/platform";
+import { resumeStatusText, type ResumeStatus } from "../lib/resumeStatus";
 import type { AccountInfo, AntigravityAccountInfo, ClaudeState } from "../types";
 
 interface Access {
@@ -15,7 +16,7 @@ interface Access {
   cooldown_seconds: number;
 }
 interface Connection { settings: Access; command: string; args: string[]; backend_alive: boolean; agy_supported: boolean }
-interface Operation { operation_id: string; tool: string; state: string; error: string | null; result: { resume_requested_sessions?: number; resume_verified?: boolean } | null }
+interface Operation { operation_id: string; tool: string; state: string; error: string | null; result: (ResumeStatus & { resume_requested_sessions?: number }) | null }
 
 export function AgentAccessSettings({ accounts }: { accounts: AccountInfo[] }) {
   const [connection, setConnection] = useState<Connection | null>(null);
@@ -102,7 +103,14 @@ export function AgentAccessSettings({ accounts }: { accounts: AccountInfo[] }) {
       </details>
       <h4 className="mt-4 text-sm font-medium">Recent agent operations</h4>
       {operations.length === 0 ? <p className="mt-1 text-xs text-gray-500">No operations yet.</p> : <ul className="mt-2 max-h-44 space-y-2 overflow-y-auto text-xs">
-        {operations.map(op => <li key={op.operation_id} className="rounded border border-gray-200 p-2 dark:border-gray-700"><span className="font-medium">{op.tool} · {op.state}</span><div className="break-all text-gray-500">{op.operation_id}</div>{op.error && <p className="mt-1 text-red-600 dark:text-red-400">{op.error}</p>}{!!op.result?.resume_requested_sessions && <p className="mt-1">{op.result.resume_verified ? "Session startup verified" : `Resume requested for ${op.result.resume_requested_sessions} session(s); startup not verified`}.</p>}</li>)}
+        {operations.map(op => <li key={op.operation_id} className="rounded border border-gray-200 p-2 dark:border-gray-700">
+          <span className="font-medium">{op.tool} · {op.state}</span>
+          <div className="break-all text-gray-500">{op.operation_id}</div>
+          {op.error && <p className="mt-1 text-red-600 dark:text-red-400">{op.error}</p>}
+          {!!op.result?.resume_requested_sessions && <p className="mt-1">
+            {resumeStatusText(op.result, op.result.resume_requested_sessions)}
+          </p>}
+        </li>)}
       </ul>}
     </>}
   </section>;

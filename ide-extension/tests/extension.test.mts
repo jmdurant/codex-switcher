@@ -17,7 +17,7 @@ const compiled = await build({
     builder.onResolve({ filter: /terminalRedraw$/ }, () => ({ path: "redraw", namespace: "redraw-test" }));
     builder.onLoad({ filter: /.*/, namespace: "redraw-test" }, () => ({ contents: "export async function redrawTerminal() {}" }));
     builder.onResolve({ filter: /codexRpc$/ }, () => ({ path: "reader", namespace: "test" }));
-    builder.onLoad({ filter: /.*/, namespace: "test" }, () => ({ contents: `export class CodexReader { async isResumableSession() { return globalThis.resumableTestSession !== false; } async latestTurn() { return globalThis.readTestTurn?.() ?? null; } async interactiveSession() { return { cwd: globalThis.testSessionCwd }; } async isInteractiveSession() { return globalThis.verifyTestSession ? globalThis.verifyTestSession() : true; } async readGoal(id, cwd) { return globalThis.readTestGoal(id, cwd); } dispose() {} }` }));
+    builder.onLoad({ filter: /.*/, namespace: "test" }, () => ({ contents: `export class CodexReader { async liveDaemonSocket() { return globalThis.testSocket?.(); } async isResumableSession() { return globalThis.resumableTestSession !== false; } async latestTurn() { return globalThis.readTestTurn?.() ?? null; } async interactiveSession() { return { cwd: globalThis.testSessionCwd }; } async isInteractiveSession() { return globalThis.verifyTestSession ? globalThis.verifyTestSession() : true; } async readGoal(id, cwd) { return globalThis.readTestGoal(id, cwd); } dispose() {} }` }));
     builder.onResolve({ filter: /sessionDiscovery$/ }, () => ({ path: "discovery", namespace: "discovery-test" }));
     builder.onLoad({ filter: /.*/, namespace: "discovery-test" }, () => ({ contents: `
       export { ownerForTerminal } from ${JSON.stringify(path.resolve("src/sessionDiscovery.ts"))};
@@ -698,3 +698,165 @@ for (const policy of ["off","ask"] as const) {
 test("an unsaved Codex conversation never authorizes terminal interruption", () => scenario({unpersisted:true}));
 
 test("workspace credit dialog selects No once without submitting continue", () => capacityScenario("credits_dialog"));
+
+async function liveScenario(change: string) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "switcher-live-"));
+  const bridge = path.join(root, ".codex-switcher", "ide-bridge");
+  const outcomes = () => fs.readdir(path.join(bridge, "outcomes")).catch(() => [] as string[]);
+  async function expectOutcome(state: string) {
+    await until(async () => (await outcomes()).some(name => name.endsWith("-" + state + ".json")));
+    assert.equal((await outcomes()).filter(name => name.endsWith(".json")).length, 1);
+  }
+  let elapsed = 0;
+  class Clock extends Date { static now() { return Date.now() + elapsed; } }
+  const socket = path.join(root, "daemon.sock");
+  const events: Record<string, any> = {};
+  const intervals = new Map<number, () => void>();
+  const log: string[] = [], sent: [string, boolean][] = [], launches: string[][] = [];
+  let exited = false, switched = false;
+  const idle = "\x1b[2J\x1b[H› \x1b[2mAsk Codex to do anything\x1b[0m\x1b[3;1H" + id + "\x1b[1;3H";
+  const disposable = { dispose() {} };
+  const shellIntegration = {cwd:{fsPath:root}, executeCommand:(cmd:string,args:string[]) => launches.push([cmd,...args])};
+  const terminal = {
+    name:"Codex", processId:Promise.resolve(12), shellIntegration,
+    show() { assert.fail("In-place recovery stole focus"); },
+    sendText(text:string, enter:boolean) {
+      sent.push([text, enter]);
+      if (text) events.raw({terminal, data:"\x1b[2J\x1b[H› " + text + (change === "edit" ? " my draft" : "")});
+    },
+  };
+  const cli = execution("codex" + (change === "standalone" ? " --no-daemon" : ""));
+  const failed = { id:requestId, status:"failed", error:{codexErrorInfo:"usageLimitExceeded"},
+    completedAt:Math.floor(Date.now()/1000) - (change === "stale" ? 600 : 0) };
+  let turn:any = ["running","finished","revoked","interrupted","lostDaemon","lostHistory","lateFinish","lateFailure","closed"].includes(change)
+    ? {id:requestId, status:"inProgress"} : failed;
+  const vscode = {
+    env:{appName:"VS Code"}, Uri:{file:(f:string)=>({fsPath:f})},
+    commands:{registerCommand:()=>disposable},
+    workspace:{workspaceFolders:[{uri:{scheme:"file",fsPath:root}}],
+      getConfiguration:()=>({get:(_k:string, fallback:any)=>fallback}),
+      onDidChangeConfiguration:()=>disposable},
+    window:{terminals:[terminal], activeTerminal:terminal,
+      createTerminal:()=>({name:"fallback", show(){}, shellIntegration,processId:Promise.resolve(13)}),
+      createOutputChannel:()=>({appendLine:(line:string)=>log.push(line),dispose(){}}),
+      onDidWriteTerminalData:(fn:any)=>{events.raw=fn;return disposable;},
+      onDidStartTerminalShellExecution:(fn:any)=>{events.start=fn;return disposable;},
+      onDidEndTerminalShellExecution:(fn:any)=>{events.end=fn;return disposable;},
+      onDidCloseTerminal:(fn:any)=>{events.close=fn;return disposable;},
+      showWarningMessage:async()=>{},showInformationMessage:async()=>{}},
+  };
+  const module = { exports:{} as any };
+  vm.runInNewContext(compiled.outputFiles[0].text, {
+    module, exports:module.exports, console, performance, Buffer, Date:Clock, process:{...process,platform:"darwin",
+      kill:(_pid:number,signal:number)=>{
+        assert.equal(signal,0);
+        if(exited) throw Object.assign(Error(),{code:"ESRCH"});
+        if(change==="unknownPid") throw Object.assign(Error(),{code:"EPERM"});
+        return true;
+      }},
+    require:(name:string)=>name==="vscode"?vscode:name==="node:os"?{...os,homedir:()=>root}:require(name),
+    setTimeout,clearTimeout,setInterval:(fn:()=>void,ms:number)=>{intervals.set(ms,fn);return ms;},clearInterval:()=>{},
+    getTestOwners:()=>[],testSessionCwd:root,
+    getUnixProcesses:()=>exited ? [] : [{processId:switched && change==="replaced"?102:101,ancestors:[12],cwd:root,commandLine:cli.commandLine.value}],
+    testSocket:()=>change==="legacy" || (change==="lostDaemon" && elapsed) ? undefined : socket,
+    readTestTurn:()=>turn, readTestGoal:()=>change==="goal" || (change==="clearedGoal" && !switched) ? {
+      threadId:id,status:"usageLimited",objective:"private",tokenBudget:5000,tokensUsed:100,createdAt:1
+    } : null,
+  });
+  try {
+    module.exports.activate({subscriptions:[],extensionPath:root});
+    if(change!=="restored") events.start({terminal,execution:cli,shellIntegration});
+    events.raw({terminal,data:idle});
+    const requestFile = path.join(bridge,"requests",requestId + ".json");
+    const request = {version:3,tool:"codex",requestId,createdAtMs:Date.now(),phase:"prepare"};
+    const responses = path.join(bridge,"responses");
+    await fs.mkdir(path.dirname(requestFile),{recursive:true});
+    await fs.writeFile(requestFile, JSON.stringify(request));
+    intervals.get(250)!();
+    await until(async()=>!!(await fs.readdir(responses).catch(()=>[] as string[])).find(n=>n.endsWith(".json")));
+    const response = JSON.parse(await fs.readFile(path.join(responses,(await fs.readdir(responses)).find(n=>n.endsWith(".json"))!),"utf8"));
+    assert.equal(response.capturedSessions,1,log.join("\n"));
+    assert.equal(response.sessions[0].sessionId,id);
+    assert.equal(JSON.stringify(response).includes("private"),false);
+    if (["standalone","legacy"].includes(change)) {
+      assert.equal(response.codexDaemonSocket,undefined);
+      return;
+    }
+    assert.equal(response.codexDaemonSocket,socket);
+    if(change==="exit" || change==="repurposed") {
+      exited=true;
+      events.end({terminal,execution:cli,exitCode:1});
+      if(change==="repurposed") events.start({terminal,execution:execution("make"),shellIntegration});
+    }
+    if(change==="draft") events.raw({terminal,data:"\x1b[2J\x1b[H› my unsent draft"});
+    if(change==="different") events.raw({terminal,data:idle.replace(id,requestId)});
+    if(change==="new") turn={id,status:"completed"};
+    switched = true;
+    await fs.writeFile(requestFile,JSON.stringify({...request,phase:change==="cancel"?"cancelled":"inPlace",
+      continueCodexAfterSwitch:change!=="cancel",completedAtMs:Date.now()}));
+    intervals.get(250)!();
+    await until(()=>log.some(l=>l.includes(change==="cancel"?"Discarded cancelled":"Checking the original Codex terminal")));
+    await new Promise(resolve=>setTimeout(resolve,30));
+    if(["finished","revoked","interrupted"].includes(change)) {
+      assert.deepEqual(sent,[]);
+      turn=change==="finished"?{id:requestId,status:"completed"}:change==="revoked"?
+        {...failed,error:{codexErrorInfo:"other",message:"Fatal error: application network permission was revoked"}}:
+        {...failed,status:"interrupted"};
+      intervals.get(2000)!();
+    }
+    if (["quota","restored","revoked","interrupted","goal"].includes(change)) {
+      await until(()=>sent.length===2);
+      assert.deepEqual(sent,[[change==="goal"?"/goal resume":"continue",false],["",true]]);
+      turn={id:requestId,status:"completed"};
+      intervals.get(2000)!();
+      await new Promise(resolve=>setTimeout(resolve,25));
+      assert.equal(log.some(l=>l.includes("Confirmed a new Codex turn")),false);
+      turn={id,status:"inProgress"};
+      intervals.get(2000)!();
+      await until(()=>log.some(l=>l.includes("Confirmed a new Codex turn")));
+      await expectOutcome("recovered");
+    } else if (["running","lostDaemon","lostHistory","lateFinish","lateFailure","unknownPid","different","replaced","noNewTurn","lateRecovery"].includes(change)) {
+      const submitted = change === "noNewTurn" || change === "lateRecovery";
+      if (submitted) await until(() => sent.length === 2);
+      if (change === "lateRecovery") turn = {id, status:"inProgress"};
+      if (change === "lateFinish") turn = {id:requestId, status:"completed"};
+      if (change === "lateFailure") turn = failed;
+      if (change === "lostHistory") turn = null;
+      elapsed = 61000;
+      intervals.get(2000)!();
+      const expected = ({
+        running:"still_running", lateFinish:"startup_verified", lateFailure:"failed",
+        noNewTurn:"failed", lateRecovery:"recovered",
+      } as Record<string,string>)[change] ?? "unverified";
+      await expectOutcome(expected);
+      assert.deepEqual(sent, submitted ? [["continue",false],["",true]] : []);
+      if (change === "running") assert.ok(log.some(l => l.includes("original Codex turn is still running")));
+    } else if (change==="closed") {
+      events.close(terminal);
+      await expectOutcome("unverified");
+      assert.deepEqual(sent, []);
+    } else if (change==="exit") {
+      await until(()=>launches.length===1);
+      assert.deepEqual(launches,[["codex","resume",id]]);
+    } else if (change==="edit") {
+      await until(()=>log.some(l=>l.includes("Withheld Enter")));
+      assert.deepEqual(sent,[["continue",false]]);
+      await expectOutcome("unverified");
+    } else assert.deepEqual(sent,[],log.join("\n"));
+    const count = sent.length;
+    intervals.get(250)!();intervals.get(2000)!();
+    await new Promise(resolve=>setTimeout(resolve,35));
+    assert.equal(sent.length,count);
+    assert.equal(launches.length,change==="exit"?1:0);
+  } finally {
+    await module.exports.deactivate();
+    await fs.rm(root,{recursive:true,force:true});
+  }
+}
+for (const change of [
+  "quota","restored","running","finished","revoked","interrupted","goal","clearedGoal","new","draft","edit",
+  "stale","exit","repurposed","replaced","unknownPid","different","cancel","standalone","legacy",
+  "lostDaemon","lostHistory","lateFinish","lateFailure","noNewTurn","lateRecovery","closed"
+]) {
+  test("shared daemon in-place recovery: "+change,()=>liveScenario(change));
+}

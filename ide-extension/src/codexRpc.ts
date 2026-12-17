@@ -150,6 +150,16 @@ export class CodexReader {
     const thread = await this.readThread(threadId, cwd);
     return interactiveTerminalThread(thread);
   }
+  /** An on-disk conversation alone does not prove a shared runtime login. */
+  async liveDaemonSocket(threadId: string, cwd: string): Promise<string | undefined> {
+    if (!this.daemonPath) return;
+    const thread = await this.readThread(threadId, cwd);
+    // A loaded CLI thread reports systemError immediately after a quota
+    // rejection. The latest turn separately determines retry eligibility.
+    if (this.socket?.readyState !== WebSocket.OPEN || !interactiveTerminalThread(thread) ||
+        !["active", "idle", "systemError"].includes(thread.status?.type)) return;
+    return fs.realpath(this.daemonPath);
+  }
   /** Require a persisted rollout owned by this exact thread before interruption. */
   async isResumableSession(threadId: string, cwd: string): Promise<boolean> {
     const thread = await this.readThread(threadId, cwd);
