@@ -172,6 +172,48 @@ test("only the live footer below the Codex composer identifies a thread", async 
   }
 });
 
+test("a slow /status can still show a fresh Session ID after four seconds without a second command", async () => {
+  let state = idle;
+  let polls = 0;
+  let submissions = 0;
+  const result = await identifyAutomaticSession({
+    valid: () => true, read: async () => state, retryMissedResponse: true,
+    status: () => { state = slash; },
+    enter: () => { submissions++; state = idle; },
+    wait: async () => { if (submissions && ++polls === 28) state = status; },
+    verify: async value => value === id,
+  }, true, true);
+  assert.equal(result, id);
+  assert.equal(submissions, 1);
+});
+
+test("a timeout allows one retry only at a stable empty composer", async () => {
+  for (const after of [idle, typed, {...idle, workspaceCreditsDialog:true}, {...idle, statusPanel:true}]) {
+    let state = idle;
+    let submissions = 0;
+    const result = await identifyAutomaticSession({
+      valid: () => true, read: async () => state, retryMissedResponse: true,
+      status: () => { state = slash; },
+      enter: () => { submissions++; state = after; },
+      wait: async () => {}, verify: async () => true,
+    }, true, true);
+    assert.equal(result, undefined);
+    assert.equal(submissions, after === idle ? 2 : 1);
+  }
+});
+
+test("a credits dialog that stays open never receives /status or Enter", async () => {
+  let declines = 0;
+  const result = await identifyAutomaticSession({
+    valid: () => true, read: async () => ({...idle, workspaceCreditsDialog:true}),
+    dismissCredits: async () => { declines++; },
+    status: () => assert.fail("typed into credits dialog"), enter: () => assert.fail("submitted credits dialog"),
+    wait: async () => {}, verify: async () => true,
+  }, true, true);
+  assert.equal(declines, 1);
+  assert.equal(result, undefined);
+});
+
 test("a queued /status gets its full panel timeout after Codex startup", async () => {
   const screen = new TerminalScreen(120, 24);
   try {
@@ -226,6 +268,35 @@ test("Codex 0.178 status tabs use bold selection, dim neighbors and positioned S
       }, true, true);
       assert.equal(actual, id);
       assert.deepEqual(sent, ["status", "enter", "right", "right", "esc"]);
+    }
+  } finally { screen.dispose(); }
+});
+
+test("a 56-column Session panel wraps the UUID across aligned value rows", async () => {
+  const screen = new TerminalScreen(56, 43);
+  try {
+    const panel = "\x1b[2J\x1b[H>_ Session status\r\n\x1b[2mOverview   Configuration\x1b[0m   \x1b[1mSession\x1b[0m" +
+      "\x1b[4;3HSession:\x1b[5;23H" + id.slice(0, 32);
+    const footer = "\x1b[9;3H←/→ tabs · ↑/↓/j/k select · c copy all · esc close";
+    for (const rest of ["", "\x1b[6;1H" + id.slice(32), "\x1b[6;23Hunrelated", "\x1b[7;23H" + id.slice(32)]) {
+      screen.write(panel + rest + footer);
+      assert.equal((await screen.snapshot()).statusId, undefined);
+    }
+    screen.write(panel + "\x1b[6;23H" + id.slice(32) + footer);
+    assert.equal((await screen.snapshot()).statusId, id);
+  } finally { screen.dispose(); }
+});
+
+test("only an exact continuation at the composer cursor can authorize Enter", async () => {
+  const screen = new TerminalScreen(99, 43);
+  try {
+    for (const command of ["continue", "/goal resume"]) {
+      screen.write("\x1b[2J\x1b[H› \x1b[38;5;231m" + command + "\x1b[0m");
+      assert.equal((await screen.snapshot()).composer, command);
+      for (const extra of [" writing", "\x1b[1D", "x\x1b[1D", "\r\n", "\r\n  extra\x1b[1;" + (command.length + 3) + "H"]) {
+        screen.write("\x1b[2J\x1b[H› " + command + extra);
+        assert.equal((await screen.snapshot()).composer, "other");
+      }
     }
   } finally { screen.dispose(); }
 });

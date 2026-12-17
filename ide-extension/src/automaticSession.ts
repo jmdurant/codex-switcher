@@ -7,6 +7,8 @@ export interface AutomaticSessionTerminal {
   enter(): void;
   nextTab?(): void;
   closePanel?(): void;
+  dismissCredits?(): Promise<void>;
+  retryMissedResponse?: boolean;
   verify(id: string): Promise<boolean>;
   wait(ms: number): Promise<void>;
   diagnostic?(reason: string): void;
@@ -14,14 +16,41 @@ export interface AutomaticSessionTerminal {
 
 /** Use only newly observed /status output; old scrollback never establishes identity. */
 export async function identifyAutomaticSession(terminal: AutomaticSessionTerminal, requestStatus = false, requireFresh = false): Promise<string | undefined> {
+  const result = await probeSession(terminal, requestStatus, requireFresh);
+  if (result !== null) return result;
+  // Capture has a single chance to report a session to the switcher.
+  // Retry a missed response only after the previous probe has closed.
+  if (!requireFresh || !terminal.retryMissedResponse || !terminal.valid()) return;
+  const screen = await terminal.read();
+  if (!terminal.valid() || screen?.composer !== "empty" || screen.statusPanel || screen.statusTab ||
+      screen.workspaceCreditsDialog || screen.waitingForStartup) return;
+  terminal.diagnostic?.("retrying_capture_at_empty_prompt");
+  return (await probeSession(terminal, requestStatus, requireFresh)) ?? undefined;
+}
+
+/** Only a submitted /status with no fresh response returns null. */
+async function probeSession(terminal: AutomaticSessionTerminal, requestStatus: boolean, requireFresh: boolean): Promise<string | undefined | null> {
   const defer = (reason: string) => { terminal.diagnostic?.(reason); return undefined; };
   if (!terminal.valid()) return;
-  const before = await terminal.read();
+  let before = await terminal.read();
   if (!terminal.valid()) return;
   if (!before) return defer("no_live_output");
   // A user-requested status response in this live output stream is exact evidence too.
   if (!requireFresh && before.statusId && await terminal.verify(before.statusId) && terminal.valid()) return before.statusId;
   if (!requestStatus) return;
+  // Restored terminals may only see this dialog on the next heartbeat.
+  // A switch needs to wait for its dismissal before recording zero sessions.
+  if (requireFresh && before.workspaceCreditsDialog && terminal.dismissCredits) {
+    await terminal.dismissCredits();
+    for (let poll = 0; poll < 15; poll++) {
+      await terminal.wait(150);
+      if (!terminal.valid()) return;
+      before = await terminal.read();
+      if (!terminal.valid() || !before) return;
+      if (!before.workspaceCreditsDialog && before.composer === "empty") break;
+      if (before.statusPanel || before.statusTab || before.composerReason === "visible_input_at_cursor") break;
+    }
+  }
   if (before.waitingForStartup) return defer("waiting_for_startup");
   if (before.workspaceCreditsDialog) return defer("workspace_credits_dialog");
   if (before.statusPanel || before.statusTab) return defer("status_already_open");
@@ -48,14 +77,16 @@ export async function identifyAutomaticSession(terminal: AutomaticSessionTermina
   terminal.enter();
   try {
     let expectedTab: TerminalSnapshot["statusTab"] = "Overview";
-    // Codex can queue /status behind startup even after showing an empty prompt.
-    // Allow up to 12 extra seconds for startup, then the normal panel timeout.
+    let lastPanel = "panel_not_seen";
+    // A quota lookup can delay the status panel beyond three seconds.
+    // Give it six seconds, plus up to 12 seconds for a queued startup.
     let startupPolls = 0;
-    for (let attempt = 0; attempt < 20;) {
+    for (let attempt = 0; attempt < 40;) {
       await terminal.wait(150);
       if (!terminal.valid()) return;
       const response = await terminal.read();
       if (!terminal.valid() || !response) return;
+      if (response.statusPanel) lastPanel = response.statusTab ?? "tab_not_recognized";
       if (response.waitingForStartup && !response.statusPanel && startupPolls < 80) {
         startupPolls++;
         continue;
@@ -71,7 +102,8 @@ export async function identifyAutomaticSession(terminal: AutomaticSessionTermina
       if (await terminal.verify(response.statusId) && terminal.valid()) return response.statusId;
       return defer("status_verification_failed");
     }
-    return defer("no_fresh_status_response");
+    terminal.diagnostic?.(`no_fresh_status_response (${lastPanel})`);
+    return null;
   } finally {
     await closeProbePanel(terminal);
   }

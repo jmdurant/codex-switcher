@@ -307,3 +307,18 @@ turn during the one-minute recovery window. It can continue after a verified
 `Fatal error: application network permission was revoked` failure when network
 recovery is automatic. A new turn, normal completion, or another error cancels
 that continuation.
+
+Version 0.2.52 sends `continue` and `/goal resume` separately from Enter so
+Codex does not treat the newline as pasted text. The extension waits for the
+exact command to appear at the composer cursor and rechecks the terminal
+before pressing Enter once. If it cannot verify the command, inspect the draft
+before submitting it manually. Narrow terminals can also display the Session
+ID across two lines in `/status`. The extension reads both lines and verifies
+the complete ID with Codex.
+
+Version 0.2.53 waits for the recognized workspace credits dialog to close
+before checking the session ID during a switch. It selects **No** once and
+waits for an empty composer. A draft or a dialog that stays open prevents
+the status request. The companion gives `/status` six seconds to respond
+and retries a missed response once during capture if the prompt is empty.
+Timeout logs include the last recognized tab without recording terminal text.

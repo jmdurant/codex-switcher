@@ -40,7 +40,16 @@ async function capacityScenario(change: string) {
   let goal: any = null;
   let verificationCalls = 0;
   const disposable = { dispose() {} };
-  const terminal: any = { name: "Codex", processId: Promise.resolve(11), show() {}, sendText: (s: string) => sent.push(s), shellIntegration: { cwd: { fsPath: root } } };
+  let ex: ReturnType<typeof execution>;
+  const terminal: any = { name: "Codex", processId: Promise.resolve(11), show() {},
+    sendText(text: string, newline: boolean) {
+      sent.push(text);
+      if (text === "continue" || text === "/goal resume") {
+        assert.equal(newline, false);
+        ex.push("\x1b[2J\x1b[H› " + text);
+        if (change === "focus_after_text") vscode.window.activeTerminal = terminal;
+      } else if (!text) assert.equal(newline, true);
+    }, shellIntegration: { cwd: { fsPath: root } } };
   const overrides: Record<string, unknown> = {};
   if (change === "network_ask" || change === "network_off") overrides.networkGoal = change.slice(8);
   if (change.startsWith("custom_")) {
@@ -87,7 +96,7 @@ async function capacityScenario(change: string) {
   });
   try {
     module.exports.activate({ subscriptions: [], extensionPath: root });
-    const ex = execution(change === "provider_notice" ? "agy" : change === "status_retry" ? "codex" : `codex resume ${id}`);
+    ex = execution(change === "provider_notice" ? "agy" : change === "status_retry" ? "codex" : `codex resume ${id}`);
     events.start({ terminal, execution: ex, shellIntegration: terminal.shellIntegration });
     if (change === "credits_dialog") {
       ex.push("\x1b[2J\x1b[HYour workspace is out of credits. Ask your workspace owner to refill in order to continue.\r\nUsage limit reached\r\n1. Yes (y)\r\n› 2. No (default) (n)");
@@ -150,7 +159,7 @@ async function capacityScenario(change: string) {
       if (change === "network_prompt_changed" || change === "network_ordinary_typing") { ex.push("another prompt"); await new Promise(resolve => setTimeout(resolve, 10)); }
       await module.exports.testNetworkPoll();
       if (change === "network_ask") assert.ok(messages.some(s => s.includes("Inspect this terminal")));
-      const expected = change === "network_ordinary" ? ["continue"] : change.startsWith("network_switch_idle") ? ["/goal resume"] : ["network_success", "network_after_switch", "network_blocked", "network_blocked_pending"].includes(change) ? [""] : [];
+      const expected = change === "network_ordinary" ? ["continue", ""] : change.startsWith("network_switch_idle") ? ["/goal resume", ""] : ["network_success", "network_after_switch", "network_blocked", "network_blocked_pending"].includes(change) ? [""] : [];
       assert.deepEqual(sent, expected);
       await module.exports.testNetworkPoll();
       assert.deepEqual(sent, expected);
@@ -163,26 +172,27 @@ async function capacityScenario(change: string) {
       assert.match(messages.at(-1)!, change === "focused" ? /background terminal/ : /set to Ask/);
     }
     if (change === "success" || change === "custom_auto") {
-      assert.deepEqual(sent,["continue"]);
+      assert.deepEqual(sent,["continue", ""]);
       now += 60000;
       await module.exports.testPoll();
-      assert.deepEqual(sent,["continue"]);
+      assert.deepEqual(sent,["continue", ""]);
       turn = {...turn,id:"01991234-1234-7123-8123-123456789aaa",status:"completed",error:null};
       await module.exports.testPoll();
       assert.ok(messages.some(s=>s.includes("acknowledged by a new turn")));
-    } else if (["paused", "blocked"].includes(change)) assert.deepEqual(sent,["continue"]);
+    } else if (change === "focus_after_text") assert.deepEqual(sent, ["continue"]);
+    else if (["paused", "blocked"].includes(change)) assert.deepEqual(sent,["continue", ""]);
     else assert.deepEqual(sent,[]);
   } finally { await module.exports.deactivate(); await fs.rm(root,{recursive:true,force:true}); }
 }
-for (const change of ["rule_commands","provider_notice","custom_ask","custom_auto","status_retry","success","ask","focused","quota","running","paused","blocked","budget_limited","unobserved","focus_during_wait","disabled","new_turn","typing","goal_changed"]) {
+for (const change of ["rule_commands","provider_notice","custom_ask","custom_auto","status_retry","success","ask","focused","quota","running","paused","blocked","budget_limited","unobserved","focus_during_wait","focus_after_text","disabled","new_turn","typing","goal_changed"]) {
   test(`capacity extension flow: ${change}`, () => capacityScenario(change));
 }
 for (const change of ["network_ordinary","network_ordinary_typing","network_ask","network_off","network_success","network_after_switch","network_blocked","network_blocked_pending","network_switch_idle","network_switch_idle_pending","network_other_error","network_goal_complete","network_prompt_changed"]) {
   test(`network goal resume flow: ${change}`, () => capacityScenario(change));
 }
 
-async function until(check: () => Promise<boolean> | boolean): Promise<void> {
-  const end = Date.now() + 2000;
+async function until(check: () => Promise<boolean> | boolean, timeout = 2000): Promise<void> {
+  const end = Date.now() + timeout;
   while (!await check()) {
     if (Date.now() > end) throw new Error("Timed out waiting for extension test state");
     await new Promise(resolve => setTimeout(resolve, 5));
@@ -215,6 +225,8 @@ async function scenario(options: {
   networkFailureAtSwitch?: boolean;
   statusProbe?: boolean;
   codex178?: boolean;
+  captureIssue?: "credits" | "draft" | "timeout";
+  afterText?: "edit" | "lateEdit" | "missing" | "exit" | "turn" | "panel" | "slow" | "footer";
   runningAtLaunch?: "revoked" | "completed" | "other" | "active" | "differentTurn" | "stale" | "changedDuringCheck";
   ordinary?: boolean; restoreOnly?: boolean; manualTurn?: boolean; draft?: boolean; idleAfterSwitch?: boolean; expectedInput?: string;
 } = {}) {
@@ -238,14 +250,34 @@ async function scenario(options: {
   let original: ReturnType<typeof execution>;
   let tab = 0;
   const idlePrompt = "\x1b[2J\x1b[H› \x1b[2mAsk Codex to do anything\x1b[0m\x1b[1;3H";
+  const credits = "\x1b[2J\x1b[HYour workspace is out of credits. Ask your workspace owner to refill in order to continue.\r\nUsage limit reached\r\n1. Yes (y)\r\n› 2. No (default) (n)";
   const disposable = { dispose() {} };
   const terminal: any = { name: "Codex", processId: Promise.resolve(11), show() {},
     sendText(text: string, newline: boolean) {
       sent.push(text); newlines.push(newline);
-      if (!options.codex178 || text === "continue") return;
+      if (text === "continue" || text === "/goal resume") {
+        const echo = "\x1b[2J\x1b[H› " + text;
+        if (options.afterText === "missing") return;
+        if (options.afterText === "slow") return setTimeout(() => resumed!.push(echo), 300);
+        resumed!.push(echo);
+        if (options.afterText === "edit") resumed!.push(" my draft");
+        if (options.afterText === "exit") events.end({terminal, execution:resumed, exitCode:0});
+        if (options.afterText === "turn") switchTurnStarted = true;
+        if (options.afterText === "panel") resumed!.push("\x1b[3;1HSession status\r\n←/→ tabs · esc close\x1b[1;11H");
+        if (options.afterText === "footer") resumed!.push("\x1b[3;1H" + requestId + "\x1b[1;11H");
+        return;
+      }
+      if (!options.codex178 || sent.at(-2) === "continue") return;
       const cli = resumed ?? original;
+      if (text === "n") {
+        assert.equal(newline, false);
+        // The heartbeat may see the same dialog before Codex repaints.
+        intervals.get(2000)!();
+        return setTimeout(() => cli.push(options.captureIssue === "draft" ? "\x1b[2J\x1b[H› my draft" : idlePrompt), 200);
+      }
       if (text === "/status") return cli.push("\x1b[2J\x1b[H› /status");
       if (text === "\x1b") return cli.push(idlePrompt);
+      if (text === "" && options.captureIssue === "timeout" && sent.length === 2) return cli.push(idlePrompt);
       if (text === "") tab = 0;
       else if (text === "\x1b[C") tab++;
       else assert.fail("Unexpected Codex input");
@@ -275,6 +307,7 @@ async function scenario(options: {
       onDidChangeConfiguration: (fn: any) => { events.config = fn; return disposable; },
     },
     window: { terminals: options.twoUnknown ? [terminal, secondTerminal] : [originalShell], activeTerminal: originalShell,
+      onDidWriteTerminalData: options.captureIssue ? (fn: any) => { events.raw = fn; return disposable; } : undefined,
       createTerminal: () => terminal,
       createOutputChannel: () => ({ appendLine: (s: string) => messages.push(s), dispose() {} }),
       onDidStartTerminalShellExecution: (fn: any) => { events.start = fn; return disposable; },
@@ -295,6 +328,10 @@ async function scenario(options: {
     resumableTestSession: !options.unpersisted,
     readTestGoal: (threadId: string) => { if (options.goalUnavailable) throw new Error("goal API unavailable"); return goalCleared || options.ordinary ? null : ({ threadId, objective: "Finish existing task", status, tokenBudget: 10000, tokensUsed: 100, createdAt: 1, ...goalChanges }); },
     readTestTurn: () => {
+      if (options.afterText === "lateEdit" && sent.at(-1) === "continue") {
+        resumed!.push(" my draft");
+        return new Promise(resolve => setTimeout(() => resolve(null), 25));
+      }
       if ((options.manualTurn && resumed) || switchTurnStarted) return {id, status: "completed"};
       const state = options.runningAtLaunch;
       if (state && (!originalTurnFinished || state === "active")) return {id: requestId, status: "inProgress"};
@@ -317,7 +354,11 @@ async function scenario(options: {
     const providerCommand = options.provider === "agy" ? `agy --conversation ${id}` : `claude --resume ${id}`;
     original = execution(options.provider ? options.unsupported ? options.provider + " --unsupported" : options.unresolved ? options.provider : providerCommand : ((options.autoDiscover || options.twoUnknown || options.codex178) ? "codex" : `codex resume ${id}`) + (options.launchMode ? ` ${options.launchMode}` : ""));
     if (!options.recovered) events.start({ terminal: originalShell, execution: original, shellIntegration: terminal.shellIntegration });
-    if (options.codex178) original.push(idlePrompt);
+    if (options.captureIssue) {
+      // A window reload restores a terminal without a shell execution stream.
+      original.push = data => events.raw({terminal, data});
+      original.push(options.captureIssue === "timeout" ? idlePrompt : credits);
+    } else if (options.codex178) original.push(idlePrompt);
     if (options.twoUnknown) events.start({ terminal: secondTerminal, execution: execution("codex"), shellIntegration: terminal.shellIntegration });
     if (options.autoDiscover && !options.ambiguous) await until(() => messages.some(s => s.includes("Automatically identified")));
     const bridge = path.join(root, ".codex-switcher", "ide-bridge");
@@ -333,9 +374,14 @@ async function scenario(options: {
       await fs.unlink(responsesDir);
       intervals.get(250)!();
     }
-    await until(async () => (await fs.readdir(responsesDir).catch(() => [])).some(name => name.endsWith(".json")));
+    await until(async () => (await fs.readdir(responsesDir).catch(() => [])).some(name => name.endsWith(".json")), options.captureIssue ? 12000 : 2000);
     const responseFile = (await fs.readdir(responsesDir)).find(name => name.endsWith(".json"))!;
     const response = JSON.parse(await fs.readFile(path.join(responsesDir, responseFile), "utf8"));
+    if (options.captureIssue === "draft") {
+      assert.equal(response.capturedSessions, 0);
+      assert.deepEqual(sent, ["n"]);
+      return;
+    }
     if (options.unpersisted) {
       assert.equal(response.capturedSessions, 0);
       assert.match(response.diagnostics[0], /not saved and resumable/);
@@ -398,18 +444,26 @@ async function scenario(options: {
       assert.deepEqual(launches[0], ["codex", "resume", id, ...(options.launchMode?.split(" ") ?? [])]);
       if (options.codex178) {
         const probe = ["/status", "", "\x1b[C", "\x1b[C", "\x1b"];
-        assert.deepEqual(sent, probe);
+        const capture = options.captureIssue === "credits" ? ["n", ...probe] :
+          options.captureIssue === "timeout" ? ["/status", "", ...probe] : probe;
+        assert.deepEqual(sent, capture);
+        if (options.captureIssue) resumed!.push = data => events.raw({terminal, data});
         resumed!.push(idlePrompt);
         await new Promise(resolve => setTimeout(resolve, 30));
         intervals.get(5000)!();
-        await until(() => messages.filter(line => line.includes("Automatically linked Codex PID")).length === 2);
-        assert.deepEqual(sent, [...probe, ...probe]);
-        intervals.get(2000)!();
-        await until(() => sent.includes("continue"));
+        await until(async () => messages.filter(line => line.includes("Automatically linked Codex PID")).length === 2 &&
+          (await outcomeFiles()).some(name => name.endsWith("-startup_verified.json")));
+        assert.deepEqual(sent, [...capture, ...probe]);
+        // Startup verification can be written while the status check is
+        // still finishing. Keep ticking the simulated heartbeat as VS Code does.
+        await until(() => {
+          intervals.get(2000)!();
+          return sent.length === capture.length + probe.length + 2;
+        });
         intervals.get(2000)!();
         await new Promise(resolve => setTimeout(resolve, 20));
-        assert.deepEqual(sent, [...probe, ...probe, "continue"]);
-        assert.equal(newlines.at(-1), true);
+        assert.deepEqual(sent, [...capture, ...probe, "continue", ""]);
+        assert.deepEqual(newlines.slice(-2), [false, true]);
         return;
       }
       if (options.statusProbe) {
@@ -434,11 +488,11 @@ async function scenario(options: {
         resumed!.push(prompt);
         await until(() => messages.some(line => line.includes("Automatically linked Codex PID")));
         intervals.get(2000)!();
-        await until(() => sent.length === 6);
+        await until(() => sent.length === 7);
         intervals.get(2000)!();
         await new Promise(resolve => setTimeout(resolve, 20));
-        assert.deepEqual(sent.slice(5), ["continue"]);
-        assert.deepEqual(newlines, [false, false, true, false, false, true]);
+        assert.deepEqual(sent.slice(5), ["continue", ""]);
+        assert.deepEqual(newlines, [false, false, true, false, false, false, true]);
         return;
       }
       if (options.ordinary || options.idleAfterSwitch) {
@@ -460,13 +514,23 @@ async function scenario(options: {
           (!options.runningAtLaunch || (options.runningAtLaunch === "revoked" && !options.policy && options.expectContinuation !== false));
         if (shouldSend) {
           await until(() => sent.length === 1);
+          assert.deepEqual(newlines, [false], "sending text and Enter together inserts a newline in Codex");
+          intervals.get(2000)!();
+          if (options.afterText && options.afterText !== "slow") {
+            await until(() => messages.some(message => message.includes("Withheld Enter")));
+            intervals.get(2000)!();
+            await new Promise(resolve => setTimeout(resolve, 20));
+            assert.deepEqual(sent, ["continue"]);
+            return;
+          }
+          await until(() => sent.length === 2);
           switchTurnStarted = true;
         }
         intervals.get(2000)!();
         await new Promise(resolve => setTimeout(resolve, 20));
-        assert.deepEqual(sent, shouldSend ? [options.expectedInput ?? "continue"] : []);
+        assert.deepEqual(sent, shouldSend ? [options.expectedInput ?? "continue", ""] : []);
         if (shouldSend) assert.ok(messages.some(message => message.includes("Observed a new or active turn")));
-        assert.ok(newlines.every(Boolean));
+        assert.deepEqual(newlines, shouldSend ? [false, true] : []);
         return;
       }
       if (options.exitStartup) {
@@ -515,10 +579,12 @@ async function scenario(options: {
         assert.deepEqual(sent, ["\x1b"]);
         assert.deepEqual(newlines, [false]);
       } else if (options.expectContinuation ?? (eligibleCapture && !options.disableBeforeReady && !options.disabledAtCapture)) {
-        await until(() => sent.length === 1);
+        const confirm = options.readyText?.includes("Resume paused goal?") || options.readyText?.includes("1. Resume goal");
+        await until(() => sent.length === (confirm ? 1 : 2));
         resumed!.push("Goal paused (/goal resume)");
         await new Promise(resolve => setTimeout(resolve, 20));
-        assert.deepEqual(sent, [options.readyText?.includes("Resume paused goal?") || options.readyText?.includes("1. Resume goal") ? "" : "/goal resume"]);
+        assert.deepEqual(sent, confirm ? [""] : ["/goal resume", ""]);
+        assert.deepEqual(newlines, confirm ? [true] : [false, true]);
       } else {
         await new Promise(resolve => setTimeout(resolve, 20));
         assert.equal(sent.length, 0);
@@ -548,8 +614,15 @@ test("successful switch continues the conversation when goal continuation is dis
 test("switch retries a missed status probe and waits for the panel to close before continuing once",
   { skip: process.platform === "win32" }, () => scenario({ordinary:true, statusProbe:true}));
 test("successful switch submits continue once for a goal-less Codex session", () => scenario({ordinary:true, expectContinuation:false}));
+for (const afterText of ["edit", "lateEdit", "missing", "exit", "turn", "panel", "slow", "footer"] as const) {
+  test("switch waits for a verified continue echo before separate Enter: " + afterText, () => scenario({ordinary:true, afterText}));
+}
 test("Codex 0.178 verifies a daemon terminal before and after a network failure during switch and continues once",
   { skip: process.platform === "win32" }, () => scenario({codex178:true, networkFailureAtSwitch:true, capturedStatus:"complete"}));
+for (const captureIssue of ["credits", "draft", "timeout"] as const) {
+  test("restored Codex terminal checks readiness before switch capture: " + captureIssue,
+    { skip: process.platform === "win32" }, () => scenario({codex178:true, recovered:true, captureIssue, ordinary:true}));
+}
 for (const state of ["revoked", "completed", "other", "active", "differentTurn", "stale", "changedDuringCheck"] as const) {
   test(`turn still running at launch only continues on a matching network revocation: ${state}`, () =>
     scenario({runningAtLaunch:state, capturedStatus:"complete", idleAfterSwitch:true}));

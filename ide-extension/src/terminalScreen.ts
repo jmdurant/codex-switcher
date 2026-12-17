@@ -5,7 +5,7 @@ import { SESSION_ID, sessionIdFromStatus } from "./goal.ts";
 
 export interface TerminalSnapshot {
   text: string;
-  composer: "empty" | "status" | "other";
+  composer: "empty" | "status" | "continue" | "/goal resume" | "other";
   composerReason?: string;
   statusId?: string;
   footerId?: string;
@@ -14,6 +14,24 @@ export interface TerminalSnapshot {
   waitingForStartup?: boolean;
   workspaceCreditsDialog?: boolean;
   statusTab?: "Overview" | "Configuration" | "Session";
+}
+
+// At 56 columns Codex puts the UUID below its label and splits it across
+// two rows. Only join adjacent, aligned fragments inside the Session tab.
+function sessionTabId(rows: string[]): string | undefined {
+  const label = rows.findIndex(row => /^\s*Session(?: ID)?:/i.test(row));
+  if (label < 0) return;
+  const value = rows[label].slice(rows[label].indexOf(":") + 1).trim();
+  if (value) return SESSION_ID.test(value) ? value.toLowerCase() : undefined;
+  let id = "";
+  let column: number | undefined;
+  for (const row of rows.slice(label + 1)) {
+    const match = /^(\s+)([a-f0-9-]+)\s*$/i.exec(row);
+    if (!match || (column !== undefined && match[1].length !== column)) break;
+    column = match[1].length;
+    id += match[2];
+  }
+  return SESSION_ID.test(id) ? id.toLowerCase() : undefined;
 }
 
 /** In-memory rendering of the output stream; never opens editor UI or stores text. */
@@ -72,7 +90,7 @@ export class TerminalScreen {
             statusTab = selected[0].name;
           }
         }
-        if (statusTab === "Session") panelId = sessionIdFromStatus(viewport.slice(index + 1, footer).join("\n"));
+        if (statusTab === "Session") panelId = sessionTabId(viewport.slice(index + 1, footer));
       }
     }
     // A reopened Session tab is fresh evidence even when it shows the same
@@ -114,6 +132,12 @@ export class TerminalScreen {
       else composerReason = "visible_input_at_cursor";
     }
     if (/^\s*› \/status$/.test(prefix) && !suffix.trim()) composer = "status";
+    // The cursor must be at the end of our single line, with no draft below.
+    const nextRow = buffer.getLine(buffer.baseY + buffer.cursorY + 1)?.translateToString(true).trim();
+    if (!suffix.trim() && (!nextRow || (footerId && nextRow.startsWith(footerId)))) {
+      if (/^\s*› continue$/.test(prefix)) composer = "continue";
+      if (/^\s*› \/goal resume$/.test(prefix)) composer = "/goal resume";
+    }
     return {waitingForStartup, workspaceCreditsDialog: workspaceCreditsDialog(text, viewport.join("\n")), text, composer, composerReason, statusPanel, statusTab, footerId, statusId: statusPanel ? panelId : this.statusId, statusRevision: this.statusRevision};
   }
   dispose(): void { void this.pending.then(() => this.terminal.dispose()); }

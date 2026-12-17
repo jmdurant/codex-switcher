@@ -84,6 +84,50 @@ function cancelRetries(): void {
   networkResumePending.clear();
   for (const active of activeExecutions.values()) active.retryPrompt?.invalidate();
 }
+
+// Codex can treat text plus Enter in one write as a multiline paste. Let
+// the composer echo the command, then check again before sending Enter alone.
+async function submitCodexCommand(
+  terminal: vscode.Terminal, active: ActiveExecution, command: "continue" | "/goal resume",
+  valid: () => boolean, eligibleTurn?: (turn: RetryTurn | null) => boolean,
+): Promise<boolean> {
+  const session = active.sessionId;
+  const generation = retryGeneration;
+  const current = () => !stopped && enabled() && generation === retryGeneration &&
+    activeExecutions.get(terminal) === active && active.sessionId === session &&
+    !!active.execution && terminalExecutions.get(terminal) === active.execution &&
+    !automaticBindings.has(terminal) && (command !== "/goal resume" || continueGoals()) && valid();
+  const cancel = (reason: string) => {
+    output.appendLine(`Withheld Enter for ${command}: ${reason}. Inspect the terminal before continuing.`);
+    return false;
+  };
+  if (!session || !current()) return cancel("terminal no longer eligible");
+  terminal.sendText(command, false);
+  const echo = async () => {
+    const screen = await readTerminalBuffer(terminal);
+    if (!current() || !screen || screen.statusPanel || screen.workspaceCreditsDialog || screen.waitingForStartup ||
+        (screen.footerId && screen.footerId !== session)) return;
+    return screen.composer;
+  };
+  for (let poll = 0; poll < 8; poll++) {
+    await new Promise(resolve => setTimeout(resolve, 150));
+    const composer = await echo();
+    if (composer === "empty") continue;
+    if (composer !== command) return cancel("composer or terminal changed");
+    // A slow terminal can receive the text just before the first poll.
+    // Start the separation from the visible echo, even in that case.
+    await new Promise(resolve => setTimeout(resolve, 100));
+    if (eligibleTurn) {
+      const latest = await within(codexReader.latestTurn(session, active.cwd), 1500);
+      if (latest === undefined || !eligibleTurn(latest)) return cancel("turn changed or could not be verified");
+    }
+    if (await echo() !== command) return cancel("composer or terminal changed");
+    terminal.sendText("", true);
+    return true;
+  }
+  return cancel("exact command echo was not observed");
+}
+
 async function pollNetworkGoalResumes(): Promise<void> {
   if (networkResumePolling || stopped || !continueGoals() || mode("networkGoal") === "off") return;
   networkResumePolling = true;
@@ -149,7 +193,9 @@ async function pollNetworkGoalResumes(): Promise<void> {
       explain(terminal, "Network goal recovery requested after verifying the failed turn and goal.");
       prompt.invalidate();
       clearPendingGoal(terminal);
-      terminal.sendText(recoveryAction === "confirm" ? "" : recoveryAction === "continue" ? "continue" : "/goal resume", true);
+      if (recoveryAction === "confirm") terminal.sendText("", true);
+      else if (!await submitCodexCommand(terminal, active, recoveryAction === "continue" ? "continue" : "/goal resume",
+        continueGoals, turn => turn?.id === pending.turn && turnMode(turn, "networkGoal") === "automatic")) continue;
       output.appendLine(`${recoveryAction === "confirm" ? "Selected Resume goal" : recoveryAction === "continue" ? "Sent continue at a fresh idle prompt" : "Sent /goal resume at a fresh idle prompt"} after the network permission error for ${session}.`);
     } catch (error) {
       output.appendLine(`Network goal resume check failed for ${session}: ${String(error)}`);
@@ -231,11 +277,12 @@ async function pollCapacityRetries(): Promise<void> {
       const claimed = await ledger.claim(session, turn.id);
       retryPending.delete(terminal);
       if (!claimed) { await offerRetry(terminal, active, turn.id, "Retry already claimed or automatic retry limit reached."); continue; }
-      // No await between final live checks and fixed input. Uncertain claims are never resent.
+      // Claim once before typing, even if verification later prevents Enter.
       if (!valid() || !deliverable() || prompt!.revision !== revision) continue;
       prompt!.invalidate();
+      if (!await submitCodexCommand(terminal, active, "continue", () => valid() && vscode.window.activeTerminal !== terminal,
+        latest => latest?.id === turn.id && turnMode(latest, "capacityRetry") === "automatic")) continue;
       explain(terminal, "Sent one capacity retry for the verified failed turn.");
-      terminal.sendText("continue", true);
       retrySent.set(session, { turn: turn.id, at: Date.now(), warned: false });
       output.appendLine(`Sent one capacity retry for ${session}, failed turn ${turn.id}. Awaiting a new turn; this turn cannot be sent again.`);
       } catch { output.appendLine(`Capacity retry check unavailable for ${session}; inspect that terminal manually.`); }
@@ -276,7 +323,8 @@ function warnAboutUnlinkedCodex(terminal: vscode.Terminal, processId: number): v
   }, 5_000);
 }
 
-async function bindAutomatically(terminal: vscode.Terminal, active: ActiveExecution, diagnostic: boolean, fresh = false): Promise<void> {
+async function bindAutomatically(terminal: vscode.Terminal, active: ActiveExecution, diagnostic: boolean, purpose?: "capture" | "resume"): Promise<void> {
+  const fresh = purpose !== undefined;
   const mayRequestStatus = () => fresh || vscode.workspace.getConfiguration("aiAccountSwitcherResume")
     .get<boolean>("requestCodexStatus", false) && active.statusRequestedForPid !== active.codexProcessId;
   const requestStatus = mayRequestStatus();
@@ -300,6 +348,8 @@ async function bindAutomatically(terminal: vscode.Terminal, active: ActiveExecut
     const id = await identifyAutomaticSession({
       valid,
       read: () => readTerminalBuffer(terminal),
+      dismissCredits: () => dismissWorkspaceCredits(terminal, active),
+      retryMissedResponse: purpose === "capture",
       status: () => {
         if (!mayRequestStatus()) return;
         output.appendLine(`Requesting /status automatically in Codex PID ${active.codexProcessId}.`);
@@ -491,7 +541,8 @@ async function observeExecution(terminal: vscode.Terminal, active: ActiveExecuti
         output.appendLine("The captured goal is already running; no continuation input sent.");
       } else {
         // Fixed TUI input only, after a goal-specific readiness signal and state check.
-        terminal.sendText(action === "confirm" ? "" : "/goal resume", true);
+        if (action === "confirm") terminal.sendText("", true);
+        else if (!await submitCodexCommand(terminal, active, "/goal resume", () => Date.now() <= pending.expiresAt)) return;
         output.appendLine("Requested continuation of the captured goal without changing its objective or budget.");
       }
       })().catch(() => {
@@ -681,7 +732,7 @@ function refreshDiscovery(diagnostic = false): Promise<void> {
               (await readTerminalBuffer(terminal))?.composer === "empty") {
             attempt.probeCount = (attempt.probeCount ?? 0) + 1;
             output.appendLine(`Checking resumed session with /status (attempt ${attempt.probeCount}/3).`);
-            await bindAutomatically(terminal, active, true, true);
+            await bindAutomatically(terminal, active, true, "resume");
           }
           if (footerId === active.sessionId && attempt && !attempt.verified && attempt.sessionId === footerId &&
               await codexReader.isInteractiveSession(footerId, active.cwd).catch(() => false)) {
@@ -872,7 +923,7 @@ async function captureRequest(request: BridgeRequest): Promise<void> {
         active.sessionId = screen.footerId;
       } else {
         active.sessionId = undefined;
-        await bindAutomatically(terminal, active, true, true);
+        await bindAutomatically(terminal, active, true, "capture");
       }
       if (activeExecutions.get(terminal) !== active) continue;
     }
@@ -1058,8 +1109,11 @@ function checkSwitchContinuations(): void {
       clearPendingGoal(terminal);
       pending.sent = true;
       attempt.continuedTurn = pending.previousTurn ?? undefined;
-      terminal.sendText(command, true);
-      output.appendLine(`Submitted ${command} in the resumed Codex terminal.`);
+      if (!await submitCodexCommand(terminal, active, command, current, eligible)) {
+        delete attempt.continuation;
+        return;
+      }
+      output.appendLine(`Sent ${command} and Enter in the resumed Codex terminal. Awaiting a new turn.`);
     })().catch(error => output.appendLine(`Switch continuation check failed: ${String(error)}`))
       .finally(() => { pending.checking = false; });
   }
