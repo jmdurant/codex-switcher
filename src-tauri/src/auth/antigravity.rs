@@ -604,13 +604,27 @@ pub fn warm_agy_account(id: &str) -> Result<()> {
     anyhow::bail!("Select this agy login before warming it on this platform")
 }
 
-// agy can refresh the shared login during a usage query. Reading the
-// password afterwards can prompt even with kSecUseAuthenticationUISkip.
-// The CLI does not identify the account, so never cache this under a saved ID.
+// Only the CLI touches Keychain during a routine macOS refresh. Check the
+// email on both sides of the query before attributing quota to a login.
 #[cfg(target_os = "macos")]
 pub fn get_live_agy_usage() -> Result<super::antigravity_cli::AgyUsageInfo> {
+    use super::antigravity_cli::{login_status_email, query_usage, AgyUsageInfo};
+
     let _lock = lock_operations()?;
-    super::antigravity_cli::query_usage()
+    let before = login_status_email().ok().flatten();
+    let report = query_usage();
+    let Some(email) = login_status_email().ok().flatten() else {
+        return report;
+    };
+    if before.as_ref() != Some(&email) || report.is_err() {
+        // The latest identity is still useful, but don't replace saved quota
+        // with a failed reading or quotas from a different account.
+        return Ok(AgyUsageInfo { email: Some(email), gemini: None, claude_and_gpt: None });
+    }
+    let mut usage = report?;
+    usage.email = Some(email);
+    cache_live_agy_quota(load_store().ok().as_ref(), &usage);
+    Ok(usage)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -643,11 +657,17 @@ pub fn get_live_agy_usage() -> Result<super::antigravity_cli::AgyUsageInfo> {
             }
         }
     }
-    if let Some(account) = store.as_ref().and_then(|store| store.accounts.iter()
-        .find(|a| a.agy_cli && a.email.is_some() && a.email == usage.email)) {
+    cache_live_agy_quota(store.as_ref(), &usage);
+    Ok(usage)
+}
+
+fn cache_live_agy_quota(store: Option<&AntigravityAccountsStore>, usage: &super::antigravity_cli::AgyUsageInfo) {
+    let (Some(store), Some(email)) = (store, &usage.email) else { return };
+    if let Some(account) = store.accounts.iter().find(|a| {
+        a.agy_cli && a.email.as_ref().is_some_and(|saved| saved.eq_ignore_ascii_case(email))
+    }) {
         let _ = store_quota(&account.id, usage.clone());
     }
-    Ok(usage)
 }
 
 #[cfg(any(test, not(target_os = "macos")))]
@@ -1691,27 +1711,55 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_quota_poll_uses_only_cli_and_keeps_usage_anonymous() {
+    fn macos_quota_poll_uses_only_cli_and_caches_only_verified_usage() {
         use std::os::unix::fs::PermissionsExt;
         if let Some(temp) = std::env::var_os("SWITCHER_TEST_QUOTA_CHILD") {
-            assert_eq!(get_config_dir().unwrap(), PathBuf::from(temp).join(".codex-switcher"));
+            let home = PathBuf::from(temp);
+            assert_eq!(get_config_dir().unwrap(), home.join(".codex-switcher"));
             assert!(load_store().unwrap().accounts.is_empty());
             let mut store = AntigravityAccountsStore::default();
-            upsert_agy_account(&mut store, "", "a@example.org".into(), b"first");
+            let first = upsert_agy_account(&mut store, "", "a@example.org".into(), b"first");
             let active = upsert_agy_account(&mut store, "", "b@example.org".into(), b"second");
             save_store(&store).unwrap();
             let report = get_live_agy_usage().unwrap();
             assert_eq!(report.headroom()[0], Some(42));
             assert!(report.email.is_none());
             assert!(cached_agy_quota(&active.id).unwrap().is_none());
+            assert!(cached_agy_quota(&first.id).unwrap().is_none());
             assert!(matches!(auto_switch_agy().unwrap(), super::super::ProviderSwitchOutcome::Waiting(reason)
                 if reason.contains("No agy model group")));
+
+            // The CLI can change independently of the last saved selection.
+            fs::write(home.join("email"), "A@Example.org").unwrap();
+            let report = get_live_agy_usage().unwrap();
+            assert_eq!(report.email.as_deref(), Some("a@example.org"));
+            assert_eq!(cached_agy_quota(&first.id).unwrap().unwrap().usage.headroom()[0], Some(42));
+            assert!(cached_agy_quota(&active.id).unwrap().is_none());
+
+            fs::write(home.join("change"), "").unwrap();
+            let changed = get_live_agy_usage().unwrap();
+            assert_eq!(changed.email.as_deref(), Some("b@example.org"));
+            assert!(changed.gemini.is_none());
+            assert!(cached_agy_quota(&active.id).unwrap().is_none());
+
+            fs::write(home.join("offline"), "").unwrap();
+            let offline = get_live_agy_usage().unwrap();
+            assert_eq!(offline.email.as_deref(), Some("b@example.org"));
+            assert!(offline.gemini.is_none());
+            assert!(cached_agy_quota(&active.id).unwrap().is_none());
             return;
         }
         let home = tempfile::tempdir().unwrap();
         let cli = home.path().join("agy");
         fs::write(&cli, r#"#!/bin/sh
+if [ "$*" = "login --status" ]; then
+    [ -f "$HOME/email" ] || exit 1
+    printf 'Signed in as %s (Google OAuth).\n' "$(/bin/cat "$HOME/email")"
+    exit 0
+fi
 [ "$*" = "usage --json" ] || exit 1
+[ ! -f "$HOME/offline" ] || exit 1
+if [ -f "$HOME/change" ]; then echo 'b@example.org' > "$HOME/email"; fi
 printf '%s\n' '{"status":"SUCCESS","response":"Gemini Models\tWeekly Limit Remaining\t42%\t-\nGemini Models\tFive Hour Limit Remaining\t81%\t-"}'
 "#).unwrap();
         fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1791,8 +1839,8 @@ printf '%s\n' '{"status":"SUCCESS","response":"Gemini Models\tWeekly Limit Remai
         #[cfg(windows)]
         let (read, write) = (|| read_windows_credential(&service), |v: &[u8]| write_windows_credential(&service, v));
         #[cfg(target_os = "macos")]
-        let (read, write) = (|| super::super::antigravity_macos::read_service(&service),
-            |v: &[u8]| super::super::antigravity_macos::write_service(&service, v));
+        let (read, write) = (|| super::super::antigravity_macos::read_service(&service, "antigravity"),
+            |v: &[u8]| super::super::antigravity_macos::write_service(&service, "antigravity", v));
         assert!(read().is_err());
         write(b"account-a").unwrap();
         let exchange = |expected: &[u8], replacement: &[u8]| {

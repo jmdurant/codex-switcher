@@ -7,7 +7,7 @@ import { claudeWindowRemaining } from "../lib/claudeQuota";
 import { ProviderSwitchDialog } from "./ProviderSwitchDialog";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ClaudeState, ClaudeUsage } from "../types";
-import { invokeBackend, isTauriRuntime, openExternalUrl } from "../lib/platform";
+import { invokeBackend, isMacOs, isTauriRuntime, openExternalUrl } from "../lib/platform";
 import { useProviderAutoSwitch } from "../hooks/useProviderAutoSwitch";
 import { ProviderResumePending, useProviderIdeResume, type ProviderSwitchOutcome } from "../hooks/useProviderIdeResume";
 import { useProviderTrayAction } from "../hooks/useProviderTrayAction";
@@ -33,7 +33,7 @@ export function ClaudeUsageView({ usage, inactive = false }: { usage: ClaudeUsag
     })}
     <p className={`text-[11px] ${usage.stale ? "text-amber-600 dark:text-amber-400" : "text-gray-500"}`}>
       {usage.stale ? "Last reported" : "Reported"} {new Date(usage.observed_at * 1000).toLocaleString()}
-      {usage.stale ? " · waiting for a fresh Claude response" : " · from Claude Code"}
+      {usage.stale ? " · waiting for fresh limits" : " · from Claude Code"}
     </p>
   </div>;
 }
@@ -54,10 +54,11 @@ export function ClaudeAccounts({ confirmAccountSwitch, autoEnabled, onAutoStatus
   const [removeId, setRemoveId] = useState<string | null>(null);
   const request = useRef(0);
   const working = useRef(false);
-  const load = useCallback(async () => {
+  const load = useCallback(async (refresh = false) => {
     const id = ++request.current;
+    if (refresh) setLoading(true);
     try {
-      const result = await invokeBackend<ClaudeState>("get_claude_state");
+      const result = await invokeBackend<ClaudeState>("get_claude_state", { refresh });
       if (id === request.current) { setState(result); setError(null); }
     } catch (error) {
       if (id === request.current) setError(message(error));
@@ -100,7 +101,9 @@ export function ClaudeAccounts({ confirmAccountSwitch, autoEnabled, onAutoStatus
     request.current += 1;
     setBusy(true); setError(null); setNotice(null);
     const addingAccount = command === "add_provider_account";
-    if (addingAccount) setNotice("Complete Claude sign-in in the terminal that opens. The app will save the login when sign-in finishes.");
+    if (addingAccount) setNotice(isMacOs
+      ? "Finish signing in through Terminal. Your current Claude login will stay in place."
+      : "Complete Claude sign-in in the terminal that opens. The app will save the login when sign-in finishes.");
     try {
       if (command === "switch_claude_account") {
         success = await ideResume.run(String(args.accountId), async () => {
@@ -113,7 +116,7 @@ export function ClaudeAccounts({ confirmAccountSwitch, autoEnabled, onAutoStatus
       }
       if (command === "capture_claude_account") setName("");
       setRemoveId(null);
-      await load();
+      await load(command === "switch_claude_account" || command === "capture_claude_account");
       refreshTray();
       setNotice(success);
     } catch (error) {
@@ -162,7 +165,7 @@ export function ClaudeAccounts({ confirmAccountSwitch, autoEnabled, onAutoStatus
               Limit resets <span aria-hidden="true">↗</span>
             </button>
           </div>
-          <p className="mt-1 text-xs text-gray-500">Current CLI login: {state?.current_email ?? "No subscription login found"}</p>
+          <p className="mt-1 text-xs text-gray-500">Current CLI login: {state?.current_email ?? (loading ? "Checking…" : "No subscription login found")}</p>
         </div>
         <ProviderAccountSettings provider="Claude" onClose={() => setRemoveId(id => id === currentAccount?.id ? null : id)}>
           <form className="grid gap-2" onSubmit={(event) => { event.preventDefault(); void run("capture_claude_account", { name: name.trim() }, "Claude login captured. Capturing the same account updates its saved login."); }}>
@@ -170,11 +173,19 @@ export function ClaudeAccounts({ confirmAccountSwitch, autoEnabled, onAutoStatus
               className="min-w-0 rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100" />
             <button type="submit" disabled={busy || auto.checking} className={button}>{busy ? "Working…" : "Capture Session"}</button>
             {guidedSignIn && <button type="button" disabled={busy || auto.checking} className={button}
-              onClick={() => void run("add_provider_account", { provider: "claude" }, "Claude account added.")}>Add Claude account</button>}
+              onClick={event => {
+                event.currentTarget.closest("details")?.removeAttribute("open");
+                void run("add_provider_account", { provider: "claude" }, isMacOs
+                  ? "Claude account saved. Choose Switch to use it."
+                  : "Claude account added.");
+              }}>Add Claude account</button>}
+            {guidedSignIn && isMacOs && <p className="text-xs text-gray-500 dark:text-gray-400">
+              Add saves a separate login. Your current account stays signed in.
+            </p>}
           </form>
           {currentAccount && warmup(currentAccount)}
-          <button disabled={busy || loading || auto.checking} className={button} onClick={() => void load()}>Refresh</button>
-          <button disabled={busy || !state || auto.checking} className={button} onClick={() => void run("set_claude_usage_tracking", { enabled: !state?.usage_tracking_enabled }, state?.usage_tracking_enabled ? "Usage tracking disabled; your previous status line was restored." : "Usage tracking enabled. Restart Claude Code and send a message to report usage.")}>
+          <button disabled={busy || loading || auto.checking} className={button} onClick={() => void load(true).then(refreshTray)}>{loading ? "Refreshing…" : "Refresh"}</button>
+          <button disabled={busy || !state || auto.checking} className={button} onClick={() => void run("set_claude_usage_tracking", { enabled: !state?.usage_tracking_enabled }, state?.usage_tracking_enabled ? "Usage tracking disabled. Your previous status line was restored." : isMacOs ? "Usage tracking enabled." : "Usage tracking enabled. Restart Claude Code and send a message to report usage.")}>
             {state?.usage_tracking_enabled ? "Disable usage tracking" : "Enable usage tracking"}
           </button>
           {currentAccount && removeControls(currentAccount.id)}
@@ -182,9 +193,15 @@ export function ClaudeAccounts({ confirmAccountSwitch, autoEnabled, onAutoStatus
         </ProviderAccountSettings>
       </div>
       {state?.usage ? <ClaudeUsageView usage={state.usage} /> : <p className="text-sm text-gray-500">
-        {loading ? "Checking Claude Code…" : state?.usage_tracking_enabled ? "Waiting for Claude Code to report its 5-hour and weekly limits after a response." : "Enable usage tracking to collect limits reported by Claude Code. Your existing status line is preserved."}
+        {loading ? "Checking Claude Code…"
+          : !state?.usage_tracking_enabled ? "Enable usage tracking to collect limits reported by Claude Code. Your existing status line is preserved."
+          : !state.current_email ? "Sign in or switch to a saved account to see its limits."
+          : isMacOs ? "Claude Code hasn’t reported limits yet. Try Settings → Refresh or send a message in Claude Code."
+          : "Waiting for Claude Code to report its 5-hour and weekly limits after a response."}
       </p>}
-      <p className="mt-3 text-xs text-gray-500">Usage updates while Claude Code is active. API keys and cloud-provider logins use their own billing and limits.</p>
+      <p className="mt-3 text-xs text-gray-500">{isMacOs && state?.usage_tracking_enabled
+        ? "The switcher checks the current login’s limits about once a minute. Saved accounts show their last report."
+        : "Usage updates while Claude Code is active. API keys and cloud-provider logins use their own billing and limits."}</p>
     </div>
     {state?.warning && <p role="status" className="mt-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-950/30 dark:text-amber-300">{state.warning}</p>}
     {error && <p role="alert" className="mt-3 rounded-lg bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950/30 dark:text-red-300">{error}</p>}

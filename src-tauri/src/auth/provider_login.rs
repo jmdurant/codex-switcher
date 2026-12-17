@@ -221,8 +221,12 @@ fn sign_in_and_capture(provider: ProviderLogin) -> Result<()> {
             .stdout(OpenOptions::new().write(true).open("CONOUT$")?)
             .stderr(OpenOptions::new().write(true).open("CONOUT$")?);
     }
-    if matches!(provider, ProviderLogin::Claude) && super::claude::running_count()? > 0 {
-        show_instruction("Sign in to the additional Claude account. Your running sessions will keep their current login.")?;
+    // On macOS, auth login can remove the existing Keychain login even
+    // when no Claude process is running. Only Switch should change it.
+    if matches!(provider, ProviderLogin::Claude)
+        && (cfg!(target_os = "macos") || super::claude::running_count()? > 0)
+    {
+        show_instruction("Sign in to Claude in a temporary profile. Your current login will stay in place. Choose Switch in the app to use the new account.")?;
         return super::claude::add_isolated_login(&mut command);
     }
     let previous = match provider {

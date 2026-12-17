@@ -9,6 +9,20 @@ use anyhow::{bail, ensure, Context, Result};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use serde_json::Value;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) const UNIFIED_SESSION_MARKER: &str = ".gemini/antigravity-unified-session";
+
+// Both keyring entries can coexist. Follow agy's marker instead of picking
+// whichever credential happens to exist first.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn credential_account(home: &Path) -> Result<&'static str> {
+    Ok(if home.join(UNIFIED_SESSION_MARKER).try_exists()? {
+        "antigravity-unified"
+    } else {
+        "antigravity"
+    })
+}
+
 #[derive(Clone, Copy)]
 enum AgyQuotaPool {
     Gemini,
@@ -323,17 +337,39 @@ pub(super) fn ensure_stopped() -> Result<()> {
     Ok(())
 }
 
-fn email_from_status(value: &Value) -> Option<String> {
-    let email = value.get("email")?.as_str()?.trim();
+fn normalize_email(email: &str) -> Option<String> {
+    let email = email.trim();
     let (user, domain) = email.split_once('@')?;
     if user.is_empty()
         || domain.is_empty()
         || domain.contains('@')
-        || email.chars().any(char::is_whitespace)
+        || email.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return None;
     }
     Some(email.to_lowercase())
+}
+
+fn email_from_status(value: &Value) -> Option<String> {
+    normalize_email(value.get("email")?.as_str()?)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn signed_in_email(status: &str) -> Option<String> {
+    let line = status.trim().strip_prefix("Signed in as ")?;
+    normalize_email(line.split_whitespace().next()?)
+}
+
+/// Noninteractive. Older agy versions may not support this command.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn login_status_email() -> Result<Option<String>> {
+    let mut command = Command::new(provider_executable("agy")?);
+    command.args(["login", "--status"]).env("PATH", agy_path()?).stdin(Stdio::null());
+    let output = super::claude::run_command(&mut command, 10)?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    Ok(signed_in_email(&String::from_utf8_lossy(&output.stdout)))
 }
 
 /// The temporary status line receives the documented agy payload. Save only
@@ -353,20 +389,9 @@ fn shell_quote(path: &Path) -> String {
 }
 
 pub(super) fn probe_identity() -> Result<String> {
-    #[cfg(target_os = "linux")]
-    {
-        let mut command = Command::new(provider_executable("agy")?);
-        command.args(["login", "--status"]).stdin(Stdio::null());
-        let output = super::claude::run_command(&mut command, 10)?;
-        if output.status.success() {
-            let status = String::from_utf8_lossy(&output.stdout);
-            if let Some(email) = status.trim().strip_prefix("Signed in as ")
-                .and_then(|line| line.split_whitespace().next())
-                .and_then(|email| email_from_status(&serde_json::json!({"email":email})))
-            {
-                return Ok(email);
-            }
-        }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(email) = login_status_email()? {
+        return Ok(email);
     }
     // Older versions only report the signed-in email in the status line.
     let temp = tempfile::tempdir()?;
@@ -441,6 +466,28 @@ pub(super) fn probe_identity() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn keyring_account_follows_the_session_marker() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(credential_account(home.path()).unwrap(), "antigravity");
+        super::super::atomic::write_private(&home.path().join(UNIFIED_SESSION_MARKER), b"").unwrap();
+        assert_eq!(credential_account(home.path()).unwrap(), "antigravity-unified");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn login_status_requires_an_explicit_signed_in_email() {
+        assert_eq!(
+            signed_in_email("Signed in as Work@Example.org (Google OAuth).\n").as_deref(),
+            Some("work@example.org")
+        );
+        for status in ["Signed out", "Last login: work@example.org", "Signed in as API key",
+            "Signed in as a@@example.org", "Signed in as user@"] {
+            assert_eq!(signed_in_email(status), None);
+        }
+    }
 
     #[test]
     fn quota_does_not_launch_cli_when_keychain_access_is_unavailable() {

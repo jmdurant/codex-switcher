@@ -73,6 +73,16 @@ impl ClaudePaths {
         self.lock_with_timeout(Duration::from_secs(2))
     }
 
+    fn lock_for_login_refresh(&self) -> Result<(fs::File, fs::File)> {
+        // A concurrent tray refresh can be waiting for the user to answer
+        // a macOS Keychain prompt. Let the panel and login helper wait for it.
+        if cfg!(target_os = "macos") {
+            self.lock_with_timeout(Duration::from_secs(60))
+        } else {
+            self.lock()
+        }
+    }
+
     fn lock_with_timeout(&self, timeout: Duration) -> Result<(fs::File, fs::File)> {
         // The tray and account panel can refresh together after a switch.
         // Retry only contention, dropping any partial lock before sleeping.
@@ -138,16 +148,38 @@ impl Login {
     fn identity(&self) -> Option<String> {
         identity(&self.account)
     }
-    fn validate_for_switch(&self) -> Result<()> {
-        if self.oauth.is_null() && self.account.is_null() {
-            return Ok(());
+
+    fn signed_out(&self) -> bool {
+        if self.oauth.is_null() {
+            return self.account.is_null() || cfg!(target_os = "macos");
         }
-        self.validate()
+        // Claude on macOS can leave the account metadata and an OAuth
+        // placeholder in Keychain after sign-out. Preserve any partial
+        // credential (including refresh-only) or unrecognized login format.
+        cfg!(target_os = "macos") && self.oauth.as_object().is_some_and(|fields| {
+            fields.iter().all(|(key, value)| match key.as_str() {
+                "accessToken" | "refreshToken" => {
+                    value.is_null() || value.as_str().is_some_and(|s| s.trim().is_empty())
+                }
+                "expiresAt" | "refreshTokenExpiresAt" | "scopes" | "subscriptionType"
+                | "rateLimitTier" => true,
+                _ => false,
+            })
+        })
+    }
+
+    fn validate_for_switch(&self) -> Result<Option<String>> {
+        // Keep the exact signed-out state for rollback, never as a snapshot.
+        if self.signed_out() {
+            return Ok(None);
+        }
+        self.validate().context("The current Claude login is incomplete. Verify it in Claude Code before switching")?;
+        Ok(self.identity())
     }
 
     fn validate(&self) -> Result<()> {
         anyhow::ensure!(self.identity().is_some(), "Claude Code account metadata is missing. Run claude auth login, quit Claude Code, then capture again.");
-        anyhow::ensure!(self.oauth.get("accessToken").and_then(Value::as_str).is_some_and(|s| !s.is_empty()),
+        anyhow::ensure!(self.oauth.get("accessToken").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()),
             "No Claude Code subscription login found. Run claude auth login, quit Claude Code, then capture again.");
         Ok(())
     }
@@ -454,12 +486,45 @@ fn override_warning(paths: &ClaudePaths) -> Result<Option<String>> {
 }
 
 pub fn state() -> Result<ClaudeState> {
+    state_at(&ClaudePaths::current()?)
+}
+
+pub(crate) fn refresh_state(_manual: bool) -> Result<ClaudeState> {
     let paths = ClaudePaths::current()?;
+    #[cfg(target_os = "macos")]
+    {
+        // The tray, panel and auto-switch timer can all refresh at once.
+        // Serialize these reads, but don't hold either account file lock
+        // during the CLI request. Switches and status-line writes can proceed.
+        use std::{sync::Mutex, time::Instant};
+        static LAST_CHECK: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+        let mut last = LAST_CHECK.lock().unwrap_or_else(|err| err.into_inner());
+        let (view, account) = snapshot(&paths)?;
+        let Some(account) = account.filter(|_| view.usage_tracking_enabled) else { return Ok(view) };
+        let Some(id) = identity(&account) else { return Ok(view) };
+        let min_age = if _manual { 5 } else { 50 };
+        if view.usage.as_ref().is_some_and(|u| Utc::now().timestamp().saturating_sub(u.observed_at) < min_age)
+            || last.as_ref().is_some_and(|(key, at)| key == &id && at.elapsed().as_secs() < min_age as u64)
+        {
+            return Ok(view);
+        }
+        *last = Some((id.clone(), Instant::now()));
+        if let Some(usage) = super::claude_usage::cli::query(&account, None) {
+            let _guard = paths.lock_for_login_refresh()?;
+            if identity(&read_json(&paths.metadata)?["oauthAccount"]).as_ref() == Some(&id) {
+                let _ = super::claude_usage::cli::record(&paths, &account, usage);
+            }
+        }
+    }
     state_at(&paths)
 }
 
 fn state_at(paths: &ClaudePaths) -> Result<ClaudeState> {
-    let _guard = paths.lock()?;
+    snapshot(paths).map(|(view, _)| view)
+}
+
+fn snapshot(paths: &ClaudePaths) -> Result<(ClaudeState, Option<Value>)> {
+    let _guard = paths.lock_for_login_refresh()?;
     let store = load_store(paths)?;
     let mut warning = override_warning(paths)?;
     let live = match read_login(paths) {
@@ -472,6 +537,9 @@ fn state_at(paths: &ClaudePaths) -> Result<ClaudeState> {
     if paths.data.join("pending-switch.json").try_exists()? {
         warning = Some("A Claude switch was interrupted. Quit Claude Code and retry switching, or capture the current login to keep it.".into());
     }
+    // A valid external login can differ from the saved selection. Display
+    // its own quota, but never query through an auth override or mid-switch.
+    let can_query = warning.is_none();
     let current_identity = live.as_ref().and_then(Login::identity);
     if warning.is_none()
         && store
@@ -518,10 +586,10 @@ fn state_at(paths: &ClaudePaths) -> Result<ClaudeState> {
         })
         .collect();
     let usage = super::claude_usage::read_usage(paths, current_identity.as_deref())?;
-    Ok(ClaudeState {
+    let view = ClaudeState {
         accounts,
         has_subscription_login: live.is_some(),
-        current_email: live.and_then(|v| {
+        current_email: live.as_ref().and_then(|v| {
             v.account
                 .get("emailAddress")
                 .and_then(Value::as_str)
@@ -531,7 +599,8 @@ fn state_at(paths: &ClaudePaths) -> Result<ClaudeState> {
         warning,
         usage_tracking_enabled: super::claude_usage::enabled(paths)?,
         usage,
-    })
+    };
+    Ok((view, live.filter(|_| can_query).map(|login| login.account)))
 }
 
 pub fn capture(name: String) -> Result<()> {
@@ -612,7 +681,7 @@ fn warm_account_at(paths: ClaudePaths, id: &str, executable: &Path) -> Result<()
     let account = store.accounts.iter_mut().find(|a| a.id == id).context("Unknown Claude login")?;
     account.login.validate()?;
     let (_, live) = read_login(&paths)?;
-    let active = live.identity() == account.login.identity();
+    let active = live.validate().is_ok() && live.identity() == account.login.identity();
     let scratch = tempfile::tempdir()?;
     let directory = scratch.path().canonicalize()?;
     let mut command = Command::new(executable);
@@ -658,14 +727,37 @@ pub(super) fn add_isolated_login(command: &mut Command) -> Result<()> {
     let directory = scratch.path().canonicalize()?;
     let isolated = ClaudePaths::resolve(&directory,
         Some(directory.to_str().context("Claude login directory must be Unicode")?), &directory)?;
+    #[cfg(target_os = "macos")]
+    anyhow::ensure!(isolated.keychain_service != paths.keychain_service,
+        "Could not isolate the temporary Claude Keychain entry. Retry adding the account.");
     let result = (|| -> Result<()> {
-        let status = command.env("CLAUDE_CONFIG_DIR", &directory)
+        let status = command.current_dir(&directory)
+            .env("CLAUDE_CONFIG_DIR", &directory)
             .env("CLAUDE_SECURESTORAGE_CONFIG_DIR", &directory)
             .args(["auth", "login", "--claudeai"]).status()
             .context("Could not start Claude sign-in")?;
         anyhow::ensure!(status.success(), "Claude sign-in did not complete");
+        // Ask the CLI for the new account's quota while its temporary
+        // profile still exists. Read the login afterwards to keep refreshes.
+        #[cfg(target_os = "macos")]
+        let initial_usage = if super::claude_usage::enabled(&paths).unwrap_or(false) {
+            let account = read_json(&isolated.metadata)?["oauthAccount"].clone();
+            super::claude_usage::cli::query(&account, Some(&directory))
+                .map(|usage| (account, usage))
+        } else {
+            None
+        };
         let (_, login) = read_login(&isolated)?;
-        save_additional_login(&paths, login)
+        #[cfg(target_os = "macos")]
+        let added = login.identity();
+        save_additional_login(&paths, login)?;
+        #[cfg(target_os = "macos")]
+        if let Some((account, usage)) = initial_usage.filter(|(a, _)| identity(a) == added) {
+            if let Ok(_guard) = paths.lock_for_login_refresh() {
+                let _ = super::claude_usage::cli::record(&paths, &account, usage);
+            }
+        }
+        Ok(())
     })();
     #[cfg(target_os = "macos")]
     {
@@ -680,14 +772,14 @@ pub(super) fn add_isolated_login(command: &mut Command) -> Result<()> {
 
 fn save_additional_login(paths: &ClaudePaths, login: Login) -> Result<()> {
     login.validate()?;
-    let _guard = paths.lock()?;
+    let _guard = paths.lock_for_login_refresh()?;
     let (_, current) = read_login(paths)?;
-    anyhow::ensure!(current.identity() != login.identity(),
-        "You signed in to the current Claude account. Choose a different account to add another login.");
     let mut store = load_store(paths)?;
     anyhow::ensure!(!paths.data.join("pending-switch.json").try_exists()?,
         "Finish the interrupted Claude switch before saving another account.");
     if current.validate().is_ok() {
+        anyhow::ensure!(current.identity() != login.identity(),
+            "You signed in to the current Claude account. Choose a different account to add another login.");
         anyhow::ensure!(read_login(paths)?.1 == current, "Claude login changed during sign-in. Retry adding the account.");
         store.selected = Some(upsert_login(&mut store, current, ""));
     }
@@ -724,8 +816,8 @@ pub(crate) fn validate_switch_target(id: &str) -> Result<()> {
     let target = store.accounts.iter().find(|a| a.id == id).context("Saved Claude account not found")?;
     target.login.validate()?;
     anyhow::ensure!(!needs_login(&target.login, Utc::now().timestamp_millis()), "Sign in to the target Claude account again");
-    before.validate_for_switch()?;
-    anyhow::ensure!(target.login.identity() != before.identity(), "This Claude account is already active");
+    let active = before.validate_for_switch()?;
+    anyhow::ensure!(target.login.identity() != active, "This Claude account is already active");
     Ok(())
 }
 
@@ -872,11 +964,11 @@ fn switch_with(
     commit: impl FnOnce(&ClaudePaths, &Store) -> Result<()>,
 ) -> Result<()> {
     let (backend, before) = read_login(paths)?;
+    let active = before.validate_for_switch()?;
     if let Some(identity) = expected_identity {
-        anyhow::ensure!(before.identity().as_deref() == Some(identity), "The current Claude login changed during the quota check");
+        anyhow::ensure!(active.as_deref() == Some(identity), "The current Claude login changed during the quota check");
     }
-    before.validate_for_switch()?;
-    if before.identity().is_some() {
+    if active.is_some() {
         upsert_login(store, before.clone(), "");
     }
     let target = store
@@ -1020,6 +1112,8 @@ fn ps_entries(output: &str) -> std::collections::HashMap<u32, String> {
 pub(super) fn running_count() -> Result<usize> { Ok(running_pids()?.len()) }
 
 pub(crate) fn running_pids() -> Result<Vec<u32>> {
+    #[cfg(target_os = "macos")]
+    let _probe = super::claude_usage::cli::PROBE_PROCESS.lock().unwrap_or_else(|err| err.into_inner());
     #[cfg(windows)]
     let pids = {
         let output = run_command(crate::commands::process::windows_powershell_command().args([
@@ -1174,6 +1268,101 @@ sed -i 's/"accessToken":[ ]*"b"/"accessToken":"renewed"/' .credentials.json
         let saved = load_store(&paths).unwrap();
         assert_eq!(saved.selected, original.selected);
         assert_eq!(saved.accounts[1].login.oauth["accessToken"], "renewed");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_add_always_runs_claude_in_a_separate_profile() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Run the actual Terminal helper in a child with a disposable HOME,
+        // custom config and fake CLI, without changing the test runner's env.
+        if let Some(home) = std::env::var_os("SWITCHER_TEST_CLAUDE_HOME") {
+            let home = PathBuf::from(home);
+            let paths = ClaudePaths::current().unwrap();
+            assert_eq!(paths.config, home.join("live"));
+            assert!(paths.data.starts_with(&home));
+            let live = login("a", "original");
+            put_credentials(&paths, &CredentialBackend::File, &json!({"claudeAiOauth":live.oauth})).unwrap();
+            write_json(&paths.metadata, &json!({"oauthAccount":live.account})).unwrap();
+            let receipt = home.join("receipt.json");
+            let add = || super::super::provider_login::run_in_terminal("claude".as_ref(), &receipt);
+
+            fs::write(home.join("cancel"), "").unwrap();
+            assert!(add().is_err());
+            assert!(read_login(&paths).unwrap().1 == live);
+            assert!(load_store(&paths).unwrap().accounts.is_empty());
+            fs::remove_file(home.join("cancel")).unwrap();
+            assert!(refresh_state(false).unwrap().usage.is_none());
+            assert!(!home.join("queries").exists());
+            super::super::claude_usage::set_enabled(true).unwrap();
+            add().unwrap();
+            assert!(read_login(&paths).unwrap().1 == live);
+            let store = load_store(&paths).unwrap();
+            assert_eq!(store.accounts.len(), 2);
+            assert_eq!(store.selected.as_ref(), Some(&store.accounts[0].id));
+            assert!(store.accounts[0].login == live);
+            assert_eq!(store.accounts[1].login.identity().as_deref(), Some("b:org"));
+            let view = refresh_state(false).unwrap();
+            let percent = |usage: &Option<super::super::claude_usage::ClaudeUsage>| {
+                usage.as_ref().unwrap().five_hour.as_ref().unwrap().used_percent
+            };
+            assert_eq!(percent(&view.usage), 20.);
+            assert_eq!(percent(&view.accounts[0].usage), 20.);
+            assert_eq!(percent(&view.accounts[1].usage), 65.);
+            assert_eq!(percent(&refresh_state(false).unwrap().usage), 20.);
+            assert_eq!(fs::read_to_string(home.join("queries")).unwrap(), "b\na\n");
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let cli = home.path().join("claude");
+        fs::write(&cli, r#"#!/bin/sh
+set -eu
+if [ "$1" = "--safe-mode" ]; then
+    read -r init; read -r quota
+    case "$init" in *initialize*) ;; *) exit 1 ;; esac
+    case "$quota" in *get_usage*) ;; *) exit 1 ;; esac
+    if [ "$CLAUDE_CONFIG_DIR" = "$HOME/live" ]; then
+        user=a; used=20
+    else
+        test "$CLAUDE_CONFIG_DIR" = "$CLAUDE_SECURESTORAGE_CONFIG_DIR"
+        user=b; used=65
+    fi
+    echo "$user" >> "$HOME/queries"
+    printf '{"type":"control_response","response":{"request_id":"account","subtype":"success","response":{"account":{"email":"%s@example.com","apiProvider":"firstParty"}}}}\n' "$user"
+    printf '{"type":"control_response","response":{"request_id":"quota","subtype":"success","response":{"rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":%s,"resets_at":"2099-01-01T00:00:00Z"}}}}}\n' "$used"
+    exit 0
+fi
+test "$*" = "auth login --claudeai"
+test "$CLAUDE_CONFIG_DIR" != "$HOME/live"
+test "$CLAUDE_CONFIG_DIR" = "$CLAUDE_SECURESTORAGE_CONFIG_DIR"
+test "$PWD" = "$CLAUDE_CONFIG_DIR"
+test ! -e "$HOME/cancel"
+echo '{"oauthAccount":{"accountUuid":"b","organizationUuid":"org","emailAddress":"b@example.com"}}' > .claude.json
+echo '{"claudeAiOauth":{"accessToken":"synthetic"}}' > .credentials.json
+"#).unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env_clear()
+            .env("SWITCHER_TEST_CLAUDE_HOME", home.path())
+            .env("HOME", home.path()).env("PATH", home.path())
+            .env("CLAUDE_CONFIG_DIR", home.path().join("live"))
+            .status().unwrap();
+        assert!(result.success());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_can_add_and_activate_the_login_named_by_signed_out_metadata() {
+        let (_dir, paths, _) = fixture();
+        write_json(&paths.config.join(".credentials.json"), &json!({})).unwrap();
+        let renewed = login("a", "renewed");
+        save_additional_login(&paths, renewed.clone()).unwrap();
+        assert!(!state_at(&paths).unwrap().has_subscription_login);
+        let mut store = load_store(&paths).unwrap();
+        switch_with(&paths, &mut store, "a", None, save_store).unwrap();
+        assert!(read_login(&paths).unwrap().1 == renewed);
     }
 
     #[test]
@@ -1389,6 +1578,55 @@ sed -i 's/"accessToken":[ ]*"b"/"accessToken":"renewed"/' .credentials.json
         write_json(&paths.config.join(".credentials.json"), &json!({})).unwrap();
         switch_with(&paths, &mut store, "b", None, save_store).unwrap();
         assert!(read_login(&paths).unwrap().1 == login("b", "b"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_switch_from_empty_oauth_preserves_snapshots_and_can_roll_back() {
+        let (_dir, paths, mut store) = fixture();
+        let file = paths.config.join(".credentials.json");
+        let placeholder = json!({
+            "claudeAiOauth": {
+                "accessToken": "", "refreshToken": "", "expiresAt": 0,
+                "scopes": [], "subscriptionType": null, "rateLimitTier": null
+            },
+            "mcpOAuth": {"keep": true}
+        });
+        write_json(&file, &placeholder).unwrap();
+        let before = read_login(&paths).unwrap().1;
+        assert!(before.validate().is_err());
+        assert_eq!(before.validate_for_switch().unwrap(), None);
+        assert!(switch_with(&paths, &mut store, "b", None, |_, _| {
+            anyhow::bail!("simulated commit failure")
+        }).is_err());
+        assert_eq!(read_json(&file).unwrap(), placeholder);
+        assert!(read_login(&paths).unwrap().1 == before);
+
+        let mut store = load_store(&paths).unwrap();
+        switch_with(&paths, &mut store, "b", None, save_store).unwrap();
+        let saved = load_store(&paths).unwrap();
+        assert!(saved.accounts[0].login == login("a", "a"));
+        assert_eq!(saved.selected.as_deref(), Some("b"));
+        assert!(read_login(&paths).unwrap().1 == login("b", "b"));
+        assert_eq!(read_json(&file).unwrap()["mcpOAuth"], placeholder["mcpOAuth"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_switch_refuses_to_replace_partial_or_unknown_credentials() {
+        let (_dir, paths, mut store) = fixture();
+        let file = paths.config.join(".credentials.json");
+        for oauth in [
+            json!({"accessToken": "", "refreshToken": "preserve"}),
+            json!({"accessToken": null, "refreshToken": {"unknown": true}}),
+            json!({"otherCredential": "preserve"}),
+        ] {
+            let original = json!({"claudeAiOauth": oauth});
+            write_json(&file, &original).unwrap();
+            assert!(switch_with(&paths, &mut store, "b", None, save_store).is_err());
+            assert_eq!(read_json(&file).unwrap(), original);
+            assert!(!paths.data.join("pending-switch.json").exists());
+        }
     }
 
     #[test]

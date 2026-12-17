@@ -2,6 +2,10 @@ import type { ImportAccountsSummary } from "../types";
 
 export type FileSource = string | File;
 
+export const isMacOs =
+  typeof navigator !== "undefined" &&
+  /(Mac|iPhone|iPod|iPad)/i.test(navigator.userAgent);
+
 export interface SwitchResumeResult {
   switched: boolean;
   activation_verified: boolean;

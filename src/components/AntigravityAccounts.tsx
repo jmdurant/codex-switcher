@@ -451,7 +451,7 @@ export function AntigravityAccounts({ confirmAccountSwitch, autoEnabled, onAutoS
           <div>
             <h3 className="text-sm font-semibold text-gray-900 dark:text-gray-100">Subscription usage</h3>
             <p className="mt-1 break-all text-xs text-gray-500 dark:text-gray-400">
-              Current CLI login{currentAgyUsage?.email && " · " + currentAgyUsage.email}
+              Current CLI login · {currentAgyUsage?.email ?? (refreshingAgy ? "Checking…" : "Email unavailable")}
             </p>
           </div>
           <ProviderAccountSettings provider="agy" onClose={() => setDeleteCandidate(id => id === currentAgyAccount?.id ? null : id)}>
@@ -492,7 +492,7 @@ export function AntigravityAccounts({ confirmAccountSwitch, autoEnabled, onAutoS
             {currentAgyAccount && removeControl(currentAgyAccount.id)}
           </ProviderAccountSettings>
         </div>
-        {currentAgyUsage ? <div className="grid gap-3 sm:grid-cols-2">
+        {currentAgyUsage?.gemini || currentAgyUsage?.claude_and_gpt ? <div className="grid gap-3 sm:grid-cols-2">
           <AgyQuota title="Gemini models" group={currentAgyUsage.gemini} />
           <AgyQuota title="Claude and GPT models" group={currentAgyUsage.claude_and_gpt} />
         </div> : <p role="status" className="text-sm text-gray-500 dark:text-gray-400">

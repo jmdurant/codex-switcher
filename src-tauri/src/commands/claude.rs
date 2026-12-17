@@ -11,8 +11,8 @@ pub async fn auto_switch_claude_account() -> Result<crate::auth::ProviderSwitchO
 }
 
 #[tauri::command]
-pub async fn get_claude_state() -> Result<claude::ClaudeState, String> {
-    tokio::task::spawn_blocking(claude::state)
+pub async fn get_claude_state(refresh: Option<bool>) -> Result<claude::ClaudeState, String> {
+    tokio::task::spawn_blocking(move || claude::refresh_state(refresh.unwrap_or(false)))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| format!("{e:#}"))

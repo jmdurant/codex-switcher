@@ -1,19 +1,11 @@
-use super::antigravity_cli::ensure_stopped;
+use super::antigravity_cli::{credential_account, ensure_stopped, UNIFIED_SESSION_MARKER as SESSION_MARKER};
 use anyhow::{ensure, Context, Result};
 use secret_service::blocking::{Item, SecretService};
 use secret_service::EncryptionType;
 use std::collections::HashMap;
 
-const SESSION_MARKER: &str = ".gemini/antigravity-unified-session";
-
 fn credential_attributes(home: &std::path::Path) -> Result<HashMap<&'static str, &'static str>> {
-    // agy selects its keyring namespace by the session marker. Both entries
-    // can coexist, so falling back to a stale login would change the identity.
-    let username = if home.join(SESSION_MARKER).try_exists()? {
-        "antigravity-unified"
-    } else {
-        "antigravity"
-    };
+    let username = credential_account(home)?;
     Ok(HashMap::from([("service", "gemini"), ("username", username)]))
 }
 

@@ -3,12 +3,16 @@
 use anyhow::{Context, Result};
 use std::{collections::HashSet, path::Path, process::Command};
 
-pub fn read_credential() -> Result<Vec<u8>> {
-    read_service("gemini")
+fn keychain_account() -> Result<&'static str> {
+    super::antigravity_cli::credential_account(&dirs::home_dir().context("Missing agy home")?)
 }
 
-pub(super) fn read_service(service: &str) -> Result<Vec<u8>> {
-    let credential = security_framework::passwords::get_generic_password(service, "antigravity")
+pub fn read_credential() -> Result<Vec<u8>> {
+    read_service("gemini", keychain_account()?)
+}
+
+pub(super) fn read_service(service: &str, account: &str) -> Result<Vec<u8>> {
+    let credential = security_framework::passwords::get_generic_password(service, account)
         .context("Could not read the Antigravity session from Keychain; sign in to Antigravity or agy and allow Keychain access")?;
     anyhow::ensure!(
         !credential.is_empty(),
@@ -18,16 +22,16 @@ pub(super) fn read_service(service: &str) -> Result<Vec<u8>> {
 }
 
 pub fn write_credential(value: &[u8]) -> Result<()> {
-    write_service("gemini", value)
+    write_service("gemini", keychain_account()?, value)
 }
 
-pub(super) fn write_service(service: &str, value: &[u8]) -> Result<()> {
+pub(super) fn write_service(service: &str, account: &str, value: &[u8]) -> Result<()> {
     anyhow::ensure!(
         !value.is_empty(),
         "The stored Antigravity credential is empty"
     );
     // Update in place through Security.framework; never put tokens in argv.
-    security_framework::passwords::set_generic_password(service, "antigravity", value)
+    security_framework::passwords::set_generic_password(service, account, value)
         .context("Could not update the Antigravity session in Keychain")
 }
 

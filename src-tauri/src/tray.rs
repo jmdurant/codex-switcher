@@ -739,7 +739,7 @@ fn poll_claude_usage<R: Runtime>(app: AppHandle<R>) {
 }
 
 fn update_claude_usage<R: Runtime>(app: &AppHandle<R>) {
-    let state = crate::auth::claude::state().ok();
+    let state = crate::auth::claude::refresh_state(false).ok();
     if let Ok(mut cache) = CLAUDE_USAGE.lock() { *cache = state; }
     refresh_menu(app);
 }

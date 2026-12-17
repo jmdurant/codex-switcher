@@ -1,6 +1,8 @@
-//! Collect documented Claude Code status-line rate limits without sending an
-//! OAuth credential to an undocumented endpoint. Full status-line input is
-//! forwarded to an existing renderer, but only quota fields are saved here.
+//! Collect subscription limits through Claude Code. Full status-line input
+//! is forwarded to an existing renderer, but only quota fields are saved here.
+#[cfg(target_os = "macos")]
+pub(super) mod cli;
+
 use super::{
     claude::{hash, identity, read_json, write_json, ClaudePaths},
     operation::lock_file,
@@ -242,6 +244,10 @@ fn collect(data: &Path, metadata: &Path, input: &Value, now: i64) -> Result<()> 
     if usage.five_hour.is_none() && usage.seven_day.is_none() {
         return Ok(());
     }
+    save_usage(data, current, usage)
+}
+
+fn save_usage(data: &Path, current: String, usage: ClaudeUsage) -> Result<()> {
     let previous_five_hour = if usage.five_hour.is_none() {
         read_record(data, &current)?.and_then(|r| r.usage.five_hour.or(r.previous_five_hour))
     } else {

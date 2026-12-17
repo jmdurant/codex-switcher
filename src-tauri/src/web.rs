@@ -154,7 +154,7 @@ fn handle_request(mut request: Request, runtime: &Runtime, dist_dir: &Path) -> a
 
 async fn invoke_web_command(command: &str, payload: Value) -> Result<Value, String> {
     match command {
-        "get_claude_state" => to_json(crate::commands::claude::get_claude_state().await?),
+        "get_claude_state" => to_json(crate::commands::claude::get_claude_state(None).await?),
         "capture_claude_account" => {
             let args: ClaudeCaptureArgs = parse_args(payload)?;
             to_json(crate::commands::claude::capture_claude_account(args.name).await?)

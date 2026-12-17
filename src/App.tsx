@@ -11,6 +11,7 @@ import type { AccountWithUsage, CodexProcessInfo, DockDisplayMode, UsageInfo } f
 import {
   exportFullBackupFile,
   importFullBackupFile,
+  isMacOs,
   isTauriRuntime,
   invokeBackend,
 } from "./lib/platform";
@@ -79,10 +80,6 @@ type AutoWarmupLedger = Record<
 >;
 const appWindow = getCurrentWindow();
 type ResizeDirection = "East" | "North" | "NorthEast" | "NorthWest" | "South" | "SouthEast" | "SouthWest" | "West";
-const isMacOs =
-  typeof navigator !== "undefined" &&
-  /(Mac|iPhone|iPod|iPad)/i.test(navigator.userAgent);
-
 function readStoredStringArray(key: string): string[] {
   if (typeof window === "undefined") return [];
   try {

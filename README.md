@@ -371,18 +371,30 @@ files. These snapshots are separate from the existing Codex import/export.
 
 Choose **Enable usage tracking** to collect the documented
 [Claude Code status-line rate limits](https://code.claude.com/docs/en/statusline#available-data).
-This preserves and forwards input to an existing status-line command; disabling
-tracking restores it. Windows uses Git Bash, as Claude Code does. Restart Claude
-and send a message: subscription usage is reported after a response, rather than
-polled from an OAuth endpoint. Missing windows remain unavailable, expired
-windows disappear, and observations older than five minutes are marked as old.
-The collector stores quota percentages, reset times, observation times, and an
-account/session binding; it does not store prompts or transcripts. A project
-status-line override can prevent the user-level collector from running.
+This preserves and forwards input to an existing status-line command. Disabling
+tracking restores it. Windows uses Git Bash, as Claude Code does.
 
-On Windows, macOS, and Linux, **Add Claude account** opens Claude Code's sign-in command in a terminal
-and captures the login when the command completes. Exit running Claude Code
-sessions before adding another login.
+With tracking enabled, macOS also asks Claude Code for subscription limits
+after sign-in and switching, then about once a minute for the active account.
+Choose **Claude Code → Settings → Refresh** to check again. These checks use
+the CLI's experimental `get_usage` control request without sending a model prompt.
+Saved accounts show their last report. If the CLI cannot provide a reading,
+the switcher keeps the previous report and can still receive status-line updates
+after a Claude response. Restart Claude Code after enabling the status line.
+
+Missing windows remain unavailable and readings older than five minutes are
+marked as old. The collector stores quota percentages, reset times, observation
+times and an account/session binding. It does not store prompts or transcripts.
+A project status-line override can prevent the user-level collector from running.
+
+On macOS, choose **Claude Code → Settings → Add Claude account** and finish
+signing in through Terminal. The switcher uses a temporary Claude profile and
+separate Keychain entry, even when Claude is closed. It saves the new account
+and keeps your current login in place. Choose **Switch** to use the new account.
+To save the account already signed in, use **Capture Session**.
+
+On Windows and Linux, **Add Claude account** opens Claude Code's sign-in command
+in a terminal and captures the login when the command completes.
 
 **Auto-switch Claude accounts** defaults to on in **Settings → Quota & switching** and switches
 after a reported limit reaches 100% used. The desktop app must be running with usage
@@ -427,11 +439,13 @@ On Windows and macOS, the **Antigravity / Gemini** section captures the currentl
 signed-in Antigravity session and lets you switch between captured sessions.
 The `agy` CLI uses the shared credential (Windows Credential Manager or macOS
 Keychain). macOS uses Security.framework directly, keeping tokens out of command
-arguments. macOS may ask you to allow access to the `gemini` / `antigravity`
-Keychain item when capturing or switching. On macOS, routine quota checks use
-`agy usage --json` without reading the Keychain directly. The CLI does not
-report an email, so live quota appears under Current login and is not saved to
-an individual account. Auto-switch verifies the login and quota before switching.
+arguments. When capturing or switching, macOS may ask you to allow access to
+the `gemini` Keychain item for `antigravity-unified` or `antigravity`, depending
+on the CLI's session mode. Routine macOS refreshes use `agy login --status`
+to check the email before and after `agy usage --json`, without reading the
+Keychain directly. The switcher saves quota to a matching account only when
+both checks agree. Older CLIs without login status can still show quota with
+the email marked unavailable. Auto-switch verifies the login and quota before switching.
 
 On Windows, macOS, and Linux, sign in to each Google account in `agy` and click **Capture agy**.
 **Add agy account** opens the CLI in a terminal and saves the account when you
