@@ -15,7 +15,7 @@ import { redrawTerminal } from "./terminalRedraw";
 import { readTerminalBuffer, startTerminalObservation, observeTerminalOutput, resizeTerminalBuffer, resetTerminalBuffer } from "./terminalBuffer";
 import { GoalDialogCleanup } from "./goalDialogCleanup";
 import { GoalContinuationPreference } from "./goalPreference";
-import { RetryLedger, RetryPrompt, NetworkResumePrompt, CodexUpdatePrompt, type RetryTurn, retryDelay, goalKey } from "./capacityRetry";
+import { RetryLedger, RetryPrompt, NetworkResumePrompt, CodexUpdatePrompt, type RetryTurn, networkPermissionRevoked, retryDelay, goalKey } from "./capacityRetry";
 import { cleanTerminalText, SESSION_ID, canContinueGoal, captureGoal, fingerprint, goalReadyAction, sessionIdFromStatus, type GoalCapture } from "./goal";
 
 const POLL_INTERVAL_MS = 250;
@@ -105,6 +105,12 @@ async function pollNetworkGoalResumes(): Promise<void> {
       if (!turn || turnMode(turn, "networkGoal") === "off" || !Number.isFinite(turn.completedAt) ||
           Date.now() - turn.completedAt! * 1000 > 15 * 60000 || turn.completedAt! * 1000 > Date.now() + 5000 ||
           prompt.observedAt < turn.completedAt! * 1000) { networkResumePending.delete(terminal); continue; }
+      // The post-switch watcher owns this turn while it verifies startup and input.
+      const attempt = resumeAttempts.get(terminal);
+      if (attempt?.continuation?.previousTurn === turn.id || attempt?.continuedTurn === turn.id) {
+        networkResumePending.delete(terminal);
+        continue;
+      }
       const goal = await codexReader.readGoal(session, active.cwd);
       if (!valid()) return;
       // A transient network failure may mark the goal blocked while Codex is
@@ -242,12 +248,24 @@ const activeExecutions = new Map<vscode.Terminal, ActiveExecution>();
 const terminalExecutions = new Map<vscode.Terminal, vscode.TerminalShellExecution>();
 interface SwitchContinuation {
   previousTurn: string | null;
+  runningAtLaunch: boolean;
   waitingFor?: string;
   checking: boolean;
   sent: boolean;
 }
 
-const resumeAttempts = new Map<vscode.Terminal, { copyId?: string; sessionId?: string; startedAt: number; continuation?: SwitchContinuation; execution?: vscode.TerminalShellExecution; probeCount?: number; verified?: boolean; outcomeBase?: string }>();
+interface ResumeAttempt {
+  copyId?: string;
+  sessionId?: string;
+  startedAt: number;
+  continuation?: SwitchContinuation;
+  continuedTurn?: string;
+  execution?: vscode.TerminalShellExecution;
+  probeCount?: number;
+  verified?: boolean;
+  outcomeBase?: string;
+}
+const resumeAttempts = new Map<vscode.Terminal, ResumeAttempt>();
 
 function warnAboutUnlinkedCodex(terminal: vscode.Terminal, processId: number): void {
   if (unlinkedCodexNotices.get(terminal) === processId) return;
@@ -410,7 +428,7 @@ async function observeExecution(terminal: vscode.Terminal, active: ActiveExecuti
       tail = (tail + chunk).slice(-8192);
       // A subsequently displayed different /status invalidates the explicit binding.
       const screen = await readTerminalBuffer(terminal);
-      const observedId = screen?.footerId ?? sessionIdFromStatus(tail) ?? screen?.statusId;
+      const observedId = screen?.statusPanel ? screen.statusId : screen?.footerId ?? sessionIdFromStatus(tail) ?? screen?.statusId;
       if (activeExecutions.get(terminal) !== active) return;
       if (observedId && active.sessionId && observedId !== active.sessionId) {
         active.retryPrompt?.invalidate();
@@ -464,7 +482,10 @@ async function observeExecution(terminal: vscode.Terminal, active: ActiveExecuti
       }
       // The goal dialog and the empty composer can become ready in the same poll.
       // They share ownership of a single post-switch submission.
-      if (attempt?.continuation) delete attempt.continuation;
+      if (attempt?.continuation) {
+        if (action !== "running") attempt.continuedTurn = attempt.continuation.previousTurn ?? undefined;
+        delete attempt.continuation;
+      }
       clearPendingGoal(terminal); // At most one input per captured resume.
       if (action === "running") {
         output.appendLine("The captured goal is already running; no continuation input sent.");
@@ -972,6 +993,16 @@ function checkSwitchContinuations(): void {
     if (!id || !active?.execution || !current()) { waiting("the matching terminal execution"); continue; }
     if (automaticBindings.has(terminal)) { waiting("the /status check to finish"); continue; }
     if (!attempt.verified) { waiting("session verification"); continue; }
+    // The daemon can still be finishing the original turn when the TUI
+    // reconnects. Only that exact turn failing with the known revocation
+    // during this handoff can change an active launch into a continuation.
+    const eligible = (turn: RetryTurn | null) => {
+      if ((turn?.id ?? null) !== pending.previousTurn || turn?.status === "inProgress") return false;
+      if (!pending.runningAtLaunch) return true;
+      const completed = (turn?.completedAt ?? 0) * 1000;
+      return networkPermissionRevoked(turn) && turnMode(turn, "networkGoal") === "automatic" &&
+        completed >= attempt.startedAt - 5000 && completed <= Date.now() + 5000;
+    };
     const ready = (screen: Awaited<ReturnType<typeof readTerminalBuffer>>) => {
       if (automaticBindings.has(terminal) || screen?.statusPanel || screen?.statusTab) {
         waiting("the /status panel to close");
@@ -995,10 +1026,16 @@ function checkSwitchContinuations(): void {
     void (async () => {
       const turn = await codexReader.latestTurn(id, active.cwd);
       if (!current()) return;
-      if ((turn?.id ?? null) !== pending.previousTurn || turn?.status === "inProgress") {
+      if (pending.runningAtLaunch && turn?.id === pending.previousTurn && turn.status === "inProgress") {
+        waiting("the original Codex turn to finish");
+        return;
+      }
+      if (!eligible(turn)) {
         clearPendingGoal(terminal);
         delete attempt.continuation;
-        output.appendLine("Observed a new or active turn in the resumed Codex session.");
+        output.appendLine(turn?.id === pending.previousTurn && pending.runningAtLaunch
+          ? "Original turn ended without an eligible network permission failure. No input sent."
+          : "Observed a new or active turn in the resumed Codex session.");
         return;
       }
       if (pending.sent) return;
@@ -1008,13 +1045,19 @@ function checkSwitchContinuations(): void {
         within(codexReader.readGoal(id, active.cwd), 1500), codexReader.latestTurn(id, active.cwd),
       ]);
       const finalScreen = await readTerminalBuffer(terminal);
-      if (!current() || (latest?.id ?? null) !== pending.previousTurn ||
-          latest?.status === "inProgress" || !ready(finalScreen)) return;
+      if (!current() || !eligible(latest) || !ready(finalScreen)) return;
       const captured = pendingGoals.get(terminal);
-      const resumeGoal = captured && continueGoals() && goal && canContinueGoal(captured.goal, goal, captured.allowBlockedNetworkGoal);
+      const resumeGoal = captured && continueGoals() && goal &&
+        canContinueGoal(captured.goal, goal, captured.allowBlockedNetworkGoal || pending.runningAtLaunch);
+      if (pending.runningAtLaunch && goal && goal.status !== "complete" && !resumeGoal) {
+        delete attempt.continuation;
+        output.appendLine("Skipped late network recovery because the current goal was not eligible.");
+        return;
+      }
       const command = resumeGoal ? "/goal resume" : "continue";
       clearPendingGoal(terminal);
       pending.sent = true;
+      attempt.continuedTurn = pending.previousTurn ?? undefined;
       terminal.sendText(command, true);
       output.appendLine(`Submitted ${command} in the resumed Codex terminal.`);
     })().catch(error => output.appendLine(`Switch continuation check failed: ${String(error)}`))
@@ -1029,9 +1072,9 @@ async function executeResume(terminal: vscode.Terminal, session: CapturedSession
     const before = await within(codexReader.readGoal(session.sessionId, session.cwd), 4000);
     if (continueAfterSwitch && enabled() && !stopped) {
       const turn = await within(codexReader.latestTurn(session.sessionId, session.cwd), 4000);
-      if (turn !== undefined && turn?.status !== "inProgress") {
-        continuation = { previousTurn: turn?.id ?? null, checking: false, sent: false };
-      } else output.appendLine("Skipped switch continuation because an idle turn history could not be verified.");
+      if (turn !== undefined) {
+        continuation = { previousTurn: turn?.id ?? null, runningAtLaunch: turn?.status === "inProgress", checking: false, sent: false };
+      } else output.appendLine("Skipped switch continuation because turn history could not be verified.");
     }
     if (cleanupDialogs()) cleanupLaunches.set(terminal, { sessionId: session.sessionId, fingerprint: before ? fingerprint(before) : undefined });
   }

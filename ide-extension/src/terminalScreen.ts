@@ -22,6 +22,8 @@ export class TerminalScreen {
   private pending: Promise<void> = Promise.resolve();
   private statusId?: string;
   private statusRevision = 0;
+  private panelId?: string;
+  private rawStatusId?: string;
   private tail = "";
   constructor(cols = 120, rows = 40) {
     const Terminal = (xterm as any).Terminal ?? (xterm as any).default.Terminal;
@@ -31,8 +33,7 @@ export class TerminalScreen {
     this.tail = (this.tail + data).slice(-8192);
     const observed = sessionIdFromStatus(this.tail);
     if (observed) {
-      this.statusId = observed;
-      this.statusRevision++;
+      this.rawStatusId = observed;
       this.tail = "";
     }
     this.pending = this.pending.then(() => new Promise<void>(resolve => this.terminal.write(data, resolve)));
@@ -46,29 +47,44 @@ export class TerminalScreen {
     const lines: string[] = [];
     for (let y = Math.max(0, buffer.baseY - 80); y < buffer.length; y++) lines.push(buffer.getLine(y)?.translateToString(true) ?? "");
     const text = lines.join("\n");
-    // Alternate-screen redraws position each row independently, so stripping
-    // ANSI from raw chunks can concatenate the Session label with prior rows.
-    const renderedId = sessionIdFromStatus(text);
-    if (renderedId && renderedId !== this.statusId) {
-      this.statusId = renderedId;
-      this.statusRevision++;
-    }
-    // Codex 0.174 displays the session ID on the third tab. Only recognize
-    // the current viewport, with the panel title, footer, and selected tab.
+    // Only navigate a live status panel with the Codex title and footer.
     const viewport = lines.slice(-this.terminal.rows);
     const waitingForStartup = viewport.some(row => /^\s*Waiting for startup\s*·\s*esc cancel/i.test(row));
     let statusTab: TerminalSnapshot["statusTab"];
-    const statusPanel = viewport.some(row => /Session status\b/.test(row)) &&
-        viewport.some(row => /tabs.*esc close/i.test(row));
+    const header = viewport.findIndex(row => /Session status\b/.test(row));
+    const footer = viewport.findIndex((row, i) => i > header && /tabs.*esc close/i.test(row));
+    const statusPanel = header >= 0 && footer > header;
+    let panelId: string | undefined;
     if (statusPanel) {
-      const index = viewport.findIndex(row => /^\s*Overview\s+Configuration\s+Session\s*$/.test(row));
+      const index = viewport.findIndex((row, i) => i > header && i < footer && /^\s*Overview\s+Configuration\s+Session\s*$/.test(row));
       if (index >= 0) {
         const tabs = buffer.getLine(buffer.length - viewport.length + index);
-        const selected = (["Overview", "Configuration", "Session"] as const).filter(
-          tab => tabs?.getCell(viewport[index].indexOf(tab))?.isUnderline());
-        if (selected.length === 1) statusTab = selected[0];
+        const labels = (["Overview", "Configuration", "Session"] as const).map(name => ({
+          name, cell: tabs?.getCell(viewport[index].indexOf(name)),
+        }));
+        // Older clients underline the selection. Codex 0.178 instead uses
+        // one bold label and dims both neighbors, independent of theme.
+        const underlined = labels.filter(({cell}) => cell?.isUnderline());
+        if (underlined.length === 1) statusTab = underlined[0].name;
+        else if (!underlined.length) {
+          const selected = labels.filter(({cell}) => cell?.isBold() && !cell.isDim());
+          if (selected.length === 1 && labels.every(tab => tab === selected[0] || tab.cell?.isDim())) {
+            statusTab = selected[0].name;
+          }
+        }
+        if (statusTab === "Session") panelId = sessionIdFromStatus(viewport.slice(index + 1, footer).join("\n"));
       }
     }
+    // A reopened Session tab is fresh evidence even when it shows the same
+    // UUID. Re-reading one frame or seeing scrollback behind a panel is not.
+    const observed = statusPanel ? panelId : this.rawStatusId ?? sessionIdFromStatus(text);
+    const fresh = statusPanel ? panelId !== this.panelId : !!this.rawStatusId || observed !== this.statusId;
+    if (observed && fresh) {
+      this.statusId = observed;
+      this.statusRevision++;
+    }
+    this.rawStatusId = undefined;
+    this.panelId = panelId;
     const line = buffer.getLine(buffer.baseY + buffer.cursorY);
     // Read only the live Codex footer beneath the composer cursor. UUIDs in
     // command output, user input, and scrollback are not terminal identities.
@@ -98,7 +114,7 @@ export class TerminalScreen {
       else composerReason = "visible_input_at_cursor";
     }
     if (/^\s*› \/status$/.test(prefix) && !suffix.trim()) composer = "status";
-    return {waitingForStartup, workspaceCreditsDialog: workspaceCreditsDialog(text, viewport.join("\n")), text, composer, composerReason, statusPanel, statusTab, footerId, statusId: this.statusId, statusRevision: this.statusRevision};
+    return {waitingForStartup, workspaceCreditsDialog: workspaceCreditsDialog(text, viewport.join("\n")), text, composer, composerReason, statusPanel, statusTab, footerId, statusId: statusPanel ? panelId : this.statusId, statusRevision: this.statusRevision};
   }
   dispose(): void { void this.pending.then(() => this.terminal.dispose()); }
 }

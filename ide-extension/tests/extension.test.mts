@@ -214,6 +214,8 @@ async function scenario(options: {
   clearAtReady?: boolean; clearAfterPrompt?: boolean; expectCleanup?: boolean;
   networkFailureAtSwitch?: boolean;
   statusProbe?: boolean;
+  codex178?: boolean;
+  runningAtLaunch?: "revoked" | "completed" | "other" | "active" | "differentTurn" | "stale" | "changedDuringCheck";
   ordinary?: boolean; restoreOnly?: boolean; manualTurn?: boolean; draft?: boolean; idleAfterSwitch?: boolean; expectedInput?: string;
 } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "switcher-extension-test-"));
@@ -225,15 +227,33 @@ async function scenario(options: {
   const launches: string[][] = [];
   const messages: string[] = [];
   let switchTurnStarted = false;
+  let originalTurnFinished = false;
+  let finishedTurnReads = 0;
   let status = options.capturedStatus ?? "active";
   let goalChanges: Record<string, unknown> = {};
   let goalCleared = false;
   let owners: any[] = options.autoDiscover ? [{sessionId:id,processId:22,ancestors:[11],commandLine:"codex" + (options.launchMode ? ` ${options.launchMode}` : "")}] : [];
   if (options.ambiguous) owners.push({sessionId:requestId,processId:23,ancestors:[11]});
   let resumed: ReturnType<typeof execution> | undefined;
+  let original: ReturnType<typeof execution>;
+  let tab = 0;
+  const idlePrompt = "\x1b[2J\x1b[H› \x1b[2mAsk Codex to do anything\x1b[0m\x1b[1;3H";
   const disposable = { dispose() {} };
   const terminal: any = { name: "Codex", processId: Promise.resolve(11), show() {},
-    sendText(text: string, newline: boolean) { sent.push(text); newlines.push(newline); },
+    sendText(text: string, newline: boolean) {
+      sent.push(text); newlines.push(newline);
+      if (!options.codex178 || text === "continue") return;
+      const cli = resumed ?? original;
+      if (text === "/status") return cli.push("\x1b[2J\x1b[H› /status");
+      if (text === "\x1b") return cli.push(idlePrompt);
+      if (text === "") tab = 0;
+      else if (text === "\x1b[C") tab++;
+      else assert.fail("Unexpected Codex input");
+      const labels = ["Overview", "Configuration", "Session"].map((name, i) =>
+        (i === tab ? "\x1b[1m" : "\x1b[2m") + name + "\x1b[0m");
+      cli.push("\x1b[2J\x1b[H>_ Session status    v0.178.0\r\n" + labels.join("   ") +
+        (tab === 2 ? "\x1b[4;3HSession:\x1b[4;24H" + id : "") + "\x1b[8;1H←/→ tabs · esc close");
+    },
     shellIntegration: { cwd: { fsPath: root }, executeCommand(executable: string, args: string[]) {
       launches.push([executable, ...args]);
       resumed = execution([executable, ...args].join(" "));
@@ -251,7 +271,7 @@ async function scenario(options: {
     env: { appName: "VS Code" }, Uri: { file: (value: string) => ({ fsPath: value }) },
     commands: { registerCommand() { return disposable; } },
     workspace: { workspaceFolders: [{ uri: { scheme: "file", fsPath: root } }],
-      getConfiguration: () => ({ get: (key: string, fallback: any) => key === "enabled" || key === "cleanupStaleGoalDialogs" ? true : ["staleGoalDialog","updatePicker"].includes(key) ? options.policy ?? fallback : fallback }),
+      getConfiguration: () => ({ get: (key: string, fallback: any) => key === "enabled" || key === "cleanupStaleGoalDialogs" ? true : ["staleGoalDialog","updatePicker","networkGoal"].includes(key) ? options.policy ?? fallback : fallback }),
       onDidChangeConfiguration: (fn: any) => { events.config = fn; return disposable; },
     },
     window: { terminals: options.twoUnknown ? [terminal, secondTerminal] : [originalShell], activeTerminal: originalShell,
@@ -274,9 +294,18 @@ async function scenario(options: {
     testSessionCwd: root,
     resumableTestSession: !options.unpersisted,
     readTestGoal: (threadId: string) => { if (options.goalUnavailable) throw new Error("goal API unavailable"); return goalCleared || options.ordinary ? null : ({ threadId, objective: "Finish existing task", status, tokenBudget: 10000, tokensUsed: 100, createdAt: 1, ...goalChanges }); },
-    readTestTurn: () => (options.manualTurn && resumed) || switchTurnStarted ? {id: requestId, status: "completed"} : options.networkFailureAtSwitch ? { id: requestId, status: "failed", error: { message: "Fatal error: application network permission was revoked" }, completedAt: Math.floor(Date.now() / 1000) } : null,
-    getUnixProcesses: () => options.statusProbe && resumed
-      ? [{ processId: process.pid, ancestors: [11], cwd: root, commandLine: "codex resume " + id }] : [],
+    readTestTurn: () => {
+      if ((options.manualTurn && resumed) || switchTurnStarted) return {id, status: "completed"};
+      const state = options.runningAtLaunch;
+      if (state && (!originalTurnFinished || state === "active")) return {id: requestId, status: "inProgress"};
+      if (state === "completed") return {id: requestId, status: "completed"};
+      if (!state && !options.networkFailureAtSwitch) return null;
+      const changed = state === "differentTurn" || (state === "changedDuringCheck" && finishedTurnReads++ > 0);
+      return { id: changed ? id : requestId, status: "failed", completedAt: Math.floor(Date.now() / 1000) - (state === "stale" ? 60 : 0),
+        error: {codexErrorInfo: "other", message: state === "other" ? "Unrelated error" : "Fatal error: application network permission was revoked"} };
+    },
+    getUnixProcesses: () => options.codex178 || (options.statusProbe && resumed)
+      ? [{ processId: process.pid, ancestors: [11], cwd: root, commandLine: resumed ? "codex resume " + id : "codex" }] : [],
     getTestOwners: () => owners,
   });
   try {
@@ -286,8 +315,9 @@ async function scenario(options: {
     }
     module.exports.activate({ subscriptions: [], extensionPath: root });
     const providerCommand = options.provider === "agy" ? `agy --conversation ${id}` : `claude --resume ${id}`;
-    const original = execution(options.provider ? options.unsupported ? options.provider + " --unsupported" : options.unresolved ? options.provider : providerCommand : ((options.autoDiscover || options.twoUnknown) ? "codex" : `codex resume ${id}`) + (options.launchMode ? ` ${options.launchMode}` : ""));
+    original = execution(options.provider ? options.unsupported ? options.provider + " --unsupported" : options.unresolved ? options.provider : providerCommand : ((options.autoDiscover || options.twoUnknown || options.codex178) ? "codex" : `codex resume ${id}`) + (options.launchMode ? ` ${options.launchMode}` : ""));
     if (!options.recovered) events.start({ terminal: originalShell, execution: original, shellIntegration: terminal.shellIntegration });
+    if (options.codex178) original.push(idlePrompt);
     if (options.twoUnknown) events.start({ terminal: secondTerminal, execution: execution("codex"), shellIntegration: terminal.shellIntegration });
     if (options.autoDiscover && !options.ambiguous) await until(() => messages.some(s => s.includes("Automatically identified")));
     const bridge = path.join(root, ".codex-switcher", "ide-bridge");
@@ -366,6 +396,22 @@ async function scenario(options: {
         return;
       }
       assert.deepEqual(launches[0], ["codex", "resume", id, ...(options.launchMode?.split(" ") ?? [])]);
+      if (options.codex178) {
+        const probe = ["/status", "", "\x1b[C", "\x1b[C", "\x1b"];
+        assert.deepEqual(sent, probe);
+        resumed!.push(idlePrompt);
+        await new Promise(resolve => setTimeout(resolve, 30));
+        intervals.get(5000)!();
+        await until(() => messages.filter(line => line.includes("Automatically linked Codex PID")).length === 2);
+        assert.deepEqual(sent, [...probe, ...probe]);
+        intervals.get(2000)!();
+        await until(() => sent.includes("continue"));
+        intervals.get(2000)!();
+        await new Promise(resolve => setTimeout(resolve, 20));
+        assert.deepEqual(sent, [...probe, ...probe, "continue"]);
+        assert.equal(newlines.at(-1), true);
+        return;
+      }
       if (options.statusProbe) {
         const prompt = "\x1b[2J\x1b[H› \x1b[2mAsk anything\x1b[0m\x1b[1;3H";
         resumed!.push(prompt);
@@ -404,7 +450,14 @@ async function scenario(options: {
           await new Promise(resolve => setTimeout(resolve, 20));
         }
         intervals.get(2000)!();
-        const shouldSend = !options.restoreOnly && !options.manualTurn && !options.draft;
+        if (options.runningAtLaunch) {
+          await until(() => messages.some(line => line.includes("the original Codex turn to finish")));
+          assert.deepEqual(sent, []);
+          originalTurnFinished = true;
+          intervals.get(2000)!();
+        }
+        const shouldSend = !options.restoreOnly && !options.manualTurn && !options.draft &&
+          (!options.runningAtLaunch || (options.runningAtLaunch === "revoked" && !options.policy && options.expectContinuation !== false));
         if (shouldSend) {
           await until(() => sent.length === 1);
           switchTurnStarted = true;
@@ -495,6 +548,18 @@ test("successful switch continues the conversation when goal continuation is dis
 test("switch retries a missed status probe and waits for the panel to close before continuing once",
   { skip: process.platform === "win32" }, () => scenario({ordinary:true, statusProbe:true}));
 test("successful switch submits continue once for a goal-less Codex session", () => scenario({ordinary:true, expectContinuation:false}));
+test("Codex 0.178 verifies a daemon terminal before and after a network failure during switch and continues once",
+  { skip: process.platform === "win32" }, () => scenario({codex178:true, networkFailureAtSwitch:true, capturedStatus:"complete"}));
+for (const state of ["revoked", "completed", "other", "active", "differentTurn", "stale", "changedDuringCheck"] as const) {
+  test(`turn still running at launch only continues on a matching network revocation: ${state}`, () =>
+    scenario({runningAtLaunch:state, capturedStatus:"complete", idleAfterSwitch:true}));
+}
+for (const policy of ["off", "ask"] as const) {
+  test(`late network revocation respects ${policy}`, () => scenario({runningAtLaunch:"revoked", ordinary:true, policy}));
+}
+test("late network revocation preserves a draft", () => scenario({runningAtLaunch:"revoked", ordinary:true, draft:true}));
+test("late network revocation cannot restart an exhausted goal", () =>
+  scenario({runningAtLaunch:"revoked", idleAfterSwitch:true, beforeLaunch:{status:"budgetLimited"}, expectContinuation:false}));
 test("switch continuation preserves a draft in the resumed terminal", () => scenario({ordinary:true, draft:true}));
 test("a manually started turn prevents duplicate switch continuation", () => scenario({ordinary:true, manualTurn:true}));
 test("goal preference does not gate an ordinary switched conversation", () => scenario({ordinary:true, disabledAtCapture:true, expectContinuation:false}));

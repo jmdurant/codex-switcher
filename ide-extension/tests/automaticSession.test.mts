@@ -199,3 +199,50 @@ test("a queued /status gets its full panel timeout after Codex startup", async (
     assert.equal(state, idle);
   } finally { screen.dispose(); }
 });
+
+test("Codex 0.178 status tabs use bold selection, dim neighbors and positioned Session values", async () => {
+  const screen = new TerminalScreen(73, 43);
+  const sent: string[] = [];
+  const tabs = ["Overview", "Configuration", "Session"];
+  let selected = 0;
+  function panel() {
+    const labels = tabs.map((name, i) => (i === selected ? "\x1b[1;38;5;231;48;5;239m" : "\x1b[2m") + name + "\x1b[0m");
+    screen.write("\x1b[2J\x1b[32;3H>_ Session status  v0.178.0\x1b[34;4H" + labels.join("   ") +
+      (selected === 2 ? "\x1b[36;3HCollaboration mode: Default\x1b[37;3H\x1b[2mSession:       \x1b[37;24H\x1b[22m" + id : "") +
+      "\x1b[42;3H←/→ tabs · ↑/↓/j/k select · c copy all · esc close");
+  }
+  const prompt = "\x1b[2J\x1b[H› \x1b[2mAsk anything\x1b[0m\x1b[1;3H";
+  try {
+    screen.write(prompt);
+    for (let probe = 0; probe < 2; probe++) {
+      sent.length = 0;
+      const actual = await identifyAutomaticSession({
+        valid: () => true, read: () => screen.snapshot(), wait: async () => {},
+        status: () => { sent.push("status"); screen.write("\x1b[2J\x1b[H› /status"); },
+        enter: () => { sent.push("enter"); selected = 0; panel(); },
+        nextTab: () => { sent.push("right"); selected++; panel(); },
+        closePanel: () => { sent.push("esc"); screen.write(prompt); },
+        verify: async value => value === id,
+      }, true, true);
+      assert.equal(actual, id);
+      assert.deepEqual(sent, ["status", "enter", "right", "right", "esc"]);
+    }
+  } finally { screen.dispose(); }
+});
+
+test("ambiguous status tab styling and an ID outside the panel cannot authorize identification", async () => {
+  const screen = new TerminalScreen(100, 24);
+  try {
+    for (const labels of [
+      "Overview   Configuration   Session",
+      "\x1b[1mOverview   Configuration\x1b[0m   \x1b[2mSession\x1b[0m",
+      "\x1b[1mOverview\x1b[0m   Configuration   Session",
+    ]) {
+      screen.write("\x1b[2J\x1b[HSession: " + id + "\r\n>_ Session status\r\n" + labels + "\r\n←/→ tabs · esc close");
+      const state = await screen.snapshot();
+      assert.equal(state.statusPanel, true);
+      assert.equal(state.statusTab, undefined);
+      assert.equal(state.statusId, undefined);
+    }
+  } finally { screen.dispose(); }
+});

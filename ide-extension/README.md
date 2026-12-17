@@ -189,10 +189,12 @@ thread without opening the status panel.
 Session discovery observes unlinked macOS and Linux Codex terminals,
 including terminals restored after an editor reload, through a silent output
 stream. It maintains an in-memory terminal screen and recognizes empty composers
-from the cursor position and dim placeholder styling. Automatic `/status` input is off by default.
-If you enable **Request Codex Status** in editor settings, it requests `/status` only
-from a stable empty composer, checks the echoed command before Enter, and verifies
-the fresh Session ID and working directory against the running daemon. It opens
+from the cursor position and dim placeholder styling. During background discovery,
+automatic `/status` input is off by default. Enable **Request Codex Status** in
+editor settings to allow it. During switch capture and relaunch, the companion
+also requests a fresh `/status` when it cannot verify the session from the live
+footer. It checks for a stable empty composer, checks the echoed command before
+Enter, and verifies the Session ID and working directory with the daemon. It opens
 no Accessible View, changes no focus or selection, and uses no clipboard.
 On macOS, when startup output was missed, it briefly changes the PTY width by one
 column and restores it to force a repaint without changing the editor layout or
@@ -297,3 +299,11 @@ Version 0.2.48 recognizes the workspace out-of-credits message together with the
 live Usage limit reached dialog and its `2. No (default) (n)` option. After a
 stable-screen check it sends the explicit `n` shortcut once, without Enter.
 Other confirmations and historical dialogs are not dismissed.
+
+Version 0.2.51 recognizes Codex CLI 0.178's bold selection in the `/status`
+panel and the underlined selection in older versions. If a turn is still
+running when the terminal reopens, the switch watcher waits for that same
+turn during the one-minute recovery window. It can continue after a verified
+`Fatal error: application network permission was revoked` failure when network
+recovery is automatic. A new turn, normal completion, or another error cancels
+that continuation.
